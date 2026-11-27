@@ -11,6 +11,9 @@ use crate::models::ImageUsage;
 
 const MAX_IMAGE_ATTEMPTS: usize = 3;
 
+/// The most photos one edit hands Gemini; Nano Banana keeps up to four or five characters consistent.
+const MAX_EDIT_INPUTS: usize = 6;
+
 /// Starts the error text of a Gemini call that failed, which `provider_failure_response`
 /// answers with 503 `provider_unavailable` rather than blaming the request.
 pub const GEMINI_UNAVAILABLE: &str = "Gemini unavailable";
@@ -113,6 +116,35 @@ struct GeminiRequest {
 struct GenerationConfig {
     #[serde(rename = "responseModalities")]
     response_modalities: Vec<String>,
+    #[serde(rename = "imageConfig", skip_serializing_if = "Option::is_none")]
+    image_config: Option<ImageConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImageConfig {
+    #[serde(rename = "aspectRatio")]
+    aspect_ratio: String,
+}
+
+/// Gemini's aspect ratio for one of the sizes OpenAI's image API takes, so a client asks both providers the same
+/// way; `auto`, nothing or anything else leaves the shape to the model, as before.
+fn aspect_ratio_for(size: Option<&str>) -> Option<&'static str> {
+    match size? {
+        "1024x1024" => Some("1:1"),
+        "1024x1536" => Some("2:3"),
+        "1536x1024" => Some("3:2"),
+        _ => None,
+    }
+}
+
+/// The prompt followed by every input photo, at most `MAX_EDIT_INPUTS`, in the order the client sent them.
+fn edit_parts(prompt: &str, images: &[String]) -> std::result::Result<Vec<GeminiPart>, AppError> {
+    let mut parts = vec![GeminiPart::Text { text: prompt.to_string() }];
+    for input in images.iter().take(MAX_EDIT_INPUTS) {
+        let (mime_type, data) = split_image_input(input)?;
+        parts.push(GeminiPart::Image { inline_data: InlineData { mime_type, data } });
+    }
+    Ok(parts)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,9 +220,10 @@ impl GeminiProvider {
         Self { api_key, model: GeminiImageModel::NanoBanana2, routing: Routing::direct() }
     }
 
-    fn image_generation_config() -> Option<GenerationConfig> {
+    fn image_generation_config(aspect_ratio: Option<&str>) -> Option<GenerationConfig> {
         Some(GenerationConfig {
             response_modalities: vec!["TEXT".to_string(), "IMAGE".to_string()],
+            image_config: aspect_ratio.map(|ratio| ImageConfig { aspect_ratio: ratio.to_string() }),
         })
     }
 
@@ -229,10 +262,10 @@ impl GeminiProvider {
     }
 
     /// The images and the model that made them.
-    async fn generate_images(&self, parts: Vec<GeminiPart>) -> Result<(Vec<ImageBytes>, &'static str)> {
+    async fn generate_images(&self, parts: Vec<GeminiPart>, aspect_ratio: Option<&str>) -> Result<(Vec<ImageBytes>, &'static str)> {
         let request_body = GeminiRequest {
             contents: vec![GeminiContent { parts }],
-            generation_config: Self::image_generation_config(),
+            generation_config: Self::image_generation_config(aspect_ratio),
         };
 
         let mut failure = ImageFailure::Declined("no response".to_string());
@@ -317,7 +350,7 @@ impl ImageProvider for GeminiProvider {
 
         for _ in 0..n {
             let parts = vec![GeminiPart::Text { text: request.prompt.clone() }];
-            let (images, model) = self.generate_images(parts).await?;
+            let (images, model) = self.generate_images(parts, aspect_ratio_for(request.size.as_deref())).await?;
             served_by = Some(model.to_string());
             for image in images {
                 all_images.push(image);
@@ -353,19 +386,11 @@ impl ImageProvider for GeminiProvider {
         let mut all_prompts = Vec::new();
         let mut served_by = None;
 
-        let (input_mime_type, input_image_data) = split_image_input(&request.image[0])?;
+        let parts = edit_parts(&request.prompt, &request.image)?;
+        let aspect_ratio = aspect_ratio_for(request.size.as_deref());
 
         for _ in 0..n {
-            let parts = vec![
-                GeminiPart::Text { text: request.prompt.clone() },
-                GeminiPart::Image {
-                    inline_data: InlineData {
-                        mime_type: input_mime_type.clone(),
-                        data: input_image_data.clone(),
-                    },
-                },
-            ];
-            let (images, model) = self.generate_images(parts).await?;
+            let (images, model) = self.generate_images(parts.clone(), aspect_ratio).await?;
             served_by = Some(model.to_string());
             for image in images {
                 all_images.push(image);
@@ -486,6 +511,35 @@ mod tests {
         assert_eq!(data, "AAAA");
         let (mime, _) = split_image_input("data:image/webp;base64,BBBB").unwrap();
         assert_eq!(mime, "image/webp");
+    }
+
+    #[test]
+    fn openai_sizes_become_gemini_aspect_ratios_and_auto_leaves_the_shape_alone() {
+        assert_eq!(aspect_ratio_for(Some("1024x1024")), Some("1:1"));
+        assert_eq!(aspect_ratio_for(Some("1024x1536")), Some("2:3"));
+        assert_eq!(aspect_ratio_for(Some("1536x1024")), Some("3:2"));
+        for size in [None, Some("auto"), Some("512x512"), Some("")] {
+            assert_eq!(aspect_ratio_for(size), None, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_image_config_is_sent_only_with_an_aspect_ratio() {
+        let plain = serde_json::to_value(GeminiProvider::image_generation_config(None)).unwrap();
+        assert!(plain.get("imageConfig").is_none());
+        let shaped = serde_json::to_value(GeminiProvider::image_generation_config(Some("2:3"))).unwrap();
+        assert_eq!(shaped["imageConfig"]["aspectRatio"], "2:3");
+        assert_eq!(shaped["responseModalities"], serde_json::json!(["TEXT", "IMAGE"]));
+    }
+
+    #[test]
+    fn an_edit_sends_the_prompt_then_every_photo_up_to_the_cap() {
+        let photos: Vec<String> = (0..8).map(|i| format!("data:image/png;base64,P{i}")).collect();
+        let parts = edit_parts("crew", &photos[..2]).unwrap();
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(&parts[0], GeminiPart::Text { text } if text == "crew"));
+        assert!(matches!(&parts[2], GeminiPart::Image { inline_data } if inline_data.data == "P1" && inline_data.mime_type == "image/png"));
+        assert_eq!(edit_parts("crew", &photos).unwrap().len(), 1 + MAX_EDIT_INPUTS);
     }
 
     #[test]
