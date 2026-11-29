@@ -5,7 +5,8 @@ An alias row holds the instructions and the shape of the reply on the service, s
 a model call can do one job (roadmap decision D39). An alias that looks at pictures says how many it takes in
 max_images (0 when left out). The rows are data, inserted by the operator and never by a
 migration. Each app keeps a folder with aliases.json (the tenant's app_id, the model, and each alias with its limits
-and reply schema) and prompts/<alias>.txt (its instructions). The SQL is idempotent: running it again updates the rows.
+and reply schema, plus a model of its own when it does not run on the tenant's) and prompts/<alias>.txt (its
+instructions). The SQL is idempotent: running it again updates the rows.
 
 Usage, from the monorepo root:
     python3 -I services/intelligence/scripts/gen_alias_sql.py apps/pay-day/tools/ai > pay-day-aliases.sql
@@ -70,7 +71,7 @@ def row(catalog, entry, folder):
     prompt = (folder / "prompts" / f"{entry['alias']}.txt").read_text(encoding="utf-8").strip()
     schema = json.dumps(entry["response_schema"], separators=(",", ":"), ensure_ascii=False)
     values = [
-        sql_string(catalog["app_id"]), sql_string(entry["alias"]), sql_string(catalog["model"]), sql_string(prompt),
+        sql_string(catalog["app_id"]), sql_string(entry["alias"]), sql_string(entry.get("model", catalog["model"])), sql_string(prompt),
         sql_string(schema), str(entry["max_tokens"]), "NULL", str(entry["flat_credits"]), str(entry["weekly_free"]),
         "1" if entry["premium_bypass"] else "0", str(entry["daily_limit"]),
         sql_string(entry["reasoning"]) if entry.get("reasoning") else "NULL", str(entry.get("max_images", 0)),
