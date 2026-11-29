@@ -128,11 +128,13 @@ pub fn gemini_image_micro_usd(model: &str, images: u32) -> u64 {
     each * images as u64
 }
 
-/// What an answered image request cost: Gemini by its per-image price, OpenAI by its token usage.
+/// What an answered image request cost: Gemini by its per-image price, OpenAI by its token usage, Workers AI by
+/// klein 4B's list price per picture (the free daily neurons make most of them free in fact).
 pub fn image_micro_usd(provider: &str, model: &str, images: u32, usage: Option<&crate::models::ImageUsage>) -> u64 {
     match provider {
         "gemini" => gemini_image_micro_usd(model, images),
         "openai" => usage.map(|u| (crate::credits::calculate_openai_cost_usd(u) * MICRO_PER_USD).ceil() as u64).unwrap_or(0),
+        "workers-ai" => crate::providers::workers_ai::KLEIN_4B_MICRO_USD_PER_IMAGE * images as u64,
         _ => 0,
     }
 }
@@ -203,6 +205,7 @@ mod tests {
         assert_eq!(gemini_image_micro_usd("gemini-3-pro-image", 1), 134_000);
         assert_eq!(gemini_image_micro_usd("standard", 1), 0);
         assert_eq!(image_micro_usd("gemini", "gemini-nano-banana-2.1", 3, None), 100_800);
+        assert_eq!(image_micro_usd("workers-ai", "@cf/black-forest-labs/flux-2-klein-4b", 2, None), 2_296);
         assert_eq!(image_micro_usd("openai", "gpt-image-2", 1, None), 0);
         assert_eq!(image_micro_usd("mock", "x", 1, None), 0);
     }

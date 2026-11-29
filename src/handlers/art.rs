@@ -15,7 +15,8 @@ use crate::handlers::chat_alias::{remember_request, replays_of_key, RememberedRe
 use crate::handlers::images_v2::{
     credit_check_failure_response, provider_failure_response, record_failed_request, FailedRequest,
 };
-use crate::providers::{self, UnifiedImageRequest};
+use crate::providers::{self, ImageProvider, ProviderResponse, UnifiedImageRequest};
+use crate::providers::workers_ai::{WorkersAiProvider, KLEIN_4B};
 use crate::rate_limit::{check_and_acquire_lock, release_lock};
 use crate::tenant::TenantPolicy;
 
@@ -136,8 +137,8 @@ async fn run(
         }
     }
 
-    let provider_response = match provider.generate_image(&unified).await {
-        Ok(response) => response,
+    let (served_name, served_model, provider_response) = match generate(env, &unified, provider.as_ref()).await {
+        Ok(served) => served,
         Err(e) => {
             let error_msg = e.to_string();
             record_failed_request(db, FailedRequest {
@@ -182,8 +183,8 @@ async fn run(
         is_free_repeat: settled,
     }).await;
 
-    record_usage(db, auth, provider.get_name(), stored_prompt, produced, &provider_response, start_time).await;
-    crate::spend::count_images(db, &auth.app_id, provider.get_name(), ART_MODEL, produced, provider_response.usage.as_ref()).await;
+    record_usage(db, auth, &served_name, &served_model, stored_prompt, produced, &provider_response, start_time).await;
+    crate::spend::count_images(db, &auth.app_id, &served_name, &served_model, produced, provider_response.usage.as_ref()).await;
 
     let data: Vec<Value> = provider_response
         .images
@@ -195,10 +196,35 @@ async fn run(
         "data": data,
         "size": ART_SIZE,
         "quality": ART_QUALITY,
-        "output_format": "png",
+        "output_format": provider_response.images.first().map(|image| image.format.as_str()).unwrap_or("png"),
         "style": request.style,
         "credits_charged": charge,
     }))
+}
+
+/// Makes the pictures with FLUX.2 klein 4B on Workers AI, about a thirtieth of Gemini's price, and with Gemini when
+/// Workers AI cannot answer: the binding is missing, the account's free neurons for the day are used up, or the
+/// prompt is refused. Returns the provider and model that made them. The mock world goes straight to its own provider.
+async fn generate(
+    env: &Env,
+    request: &UnifiedImageRequest,
+    fallback: &dyn ImageProvider,
+) -> Result<(String, String, ProviderResponse)> {
+    if !crate::mock::enabled(env) {
+        match WorkersAiProvider::new(env, KLEIN_4B) {
+            Ok(klein) => match klein.generate_image(request).await {
+                Ok(response) if !response.images.is_empty() => {
+                    return Ok((klein.get_name().to_string(), KLEIN_4B.to_string(), response));
+                }
+                Ok(_) => worker::console_log!("art: Workers AI answered no image, asking Gemini"),
+                Err(error) => worker::console_log!("art: Workers AI failed ({:?}), asking Gemini", error),
+            },
+            Err(error) => worker::console_log!("art: no Workers AI binding ({:?}), asking Gemini", error),
+        }
+    }
+    let response = fallback.generate_image(request).await?;
+    let model = response.served_by.clone().unwrap_or_else(|| ART_MODEL.to_string());
+    Ok((fallback.get_name().to_string(), model, response))
 }
 
 fn art_kind(premium: bool, settled: bool, charge: u32) -> &'static str {
@@ -218,6 +244,7 @@ async fn record_usage(
     db: &D1Database,
     auth: &AuthedUser,
     provider_name: &str,
+    model: &str,
     stored_prompt: &str,
     produced: u32,
     response: &providers::ProviderResponse,
@@ -236,7 +263,7 @@ async fn record_usage(
             auth.app_id.clone().into(),
             auth.user_id.clone().into(),
             provider_name.into(),
-            ART_MODEL.into(),
+            model.into(),
             stored_prompt.into(),
             ART_SIZE.into(),
             ART_QUALITY.into(),

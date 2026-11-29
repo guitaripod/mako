@@ -8,6 +8,7 @@ pub mod openai;
 pub mod gemini;
 pub mod route;
 pub mod chain;
+pub mod workers_ai;
 
 pub(crate) use gemini::split_image_input;
 
