@@ -61,7 +61,7 @@ pub async fn handle_generation(mut req: Request, ctx: RouteContext<()>) -> Resul
         return Ok(Response::error("Another request is already in progress", 429)?);
     }
 
-    let (provider, priced) = match image_provider(&db, &env, &policy, &app_id, &generation_req.model).await {
+    let (mut provider, priced) = match image_provider(&db, &env, &policy, &app_id, &generation_req.model).await {
         Ok(resolved) => resolved,
         Err(e) => {
             let _ = release_lock(&app_id, &user_id, &db).await;
@@ -90,6 +90,20 @@ pub async fn handle_generation(mut req: Request, ctx: RouteContext<()>) -> Resul
     let funding = plan_funding(&env, &db, &auth, priced.as_ref(), generation_req.n).await;
     if let Some(funding) = &funding {
         cost_estimate.credits = funding.credits();
+    }
+
+    if let Some(priced) = &priced {
+        let chain = edits::chain_for(&priced.tier, funding.as_ref());
+        if chain != priced.tier.chain.as_slice() {
+            provider = match ChainProvider::new(chain, &env, &policy) {
+                Ok(free) => Box::new(free),
+                Err(e) => {
+                    release_claim(&db, &auth, funding.as_ref()).await;
+                    let _ = release_lock(&app_id, &user_id, &db).await;
+                    return AppError::from(e).to_response();
+                }
+            };
+        }
     }
 
     if cost_estimate.credits > 0 {

@@ -111,6 +111,9 @@ pub fn provider_for(
     if openai::OPENAI_IMAGE_MODELS.contains(&model) {
         return Ok(Box::new(openai::OpenAIProvider::new(env, model, quality)?));
     }
+    if model == workers_ai::KLEIN_4B {
+        return Ok(Box::new(workers_ai::WorkersAiProvider::new(env, workers_ai::KLEIN_4B)?));
+    }
     Err(AppError::BadRequest(format!("Unsupported model: {}", model)).into())
 }
 
@@ -118,6 +121,8 @@ pub fn provider_for(
 pub fn provider_name(model: &str) -> &'static str {
     if model.starts_with("gemini") || model == "nano-banana-pro" {
         "gemini"
+    } else if model.starts_with("@cf/") {
+        workers_ai::PROVIDER_NAME
     } else if model == "mock" {
         "mock"
     } else {

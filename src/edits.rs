@@ -37,6 +37,8 @@ pub struct Tier {
     pub name: String,
     pub edits: u32,
     pub chain: Vec<ChainLink>,
+    /// The cheaper models a runway-funded request is served by, empty when the tier serves its own chain to everyone.
+    pub free_chain: Vec<ChainLink>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +184,7 @@ impl EditPricing {
 pub async fn load_tier(db: &D1Database, app_id: &str, model: &str) -> Result<Tier, AppError> {
     let name = tier_name_for(model);
     let row = db
-        .prepare("SELECT edits, chain FROM image_tiers WHERE app_id = ?1 AND tier = ?2")
+        .prepare("SELECT edits, chain, free_chain FROM image_tiers WHERE app_id = ?1 AND tier = ?2")
         .bind(&[app_id.into(), name.into()])
         .map_err(|e| AppError::InternalError(format!("image tier: {:?}", e)))?
         .first::<Value>(None)
@@ -191,7 +193,20 @@ pub async fn load_tier(db: &D1Database, app_id: &str, model: &str) -> Result<Tie
         .ok_or_else(|| AppError::BadRequest(format!("This app has no {} image tier", name)))?;
     let edits = whole(&row, "edits").filter(|n| *n > 0).unwrap_or(1);
     let chain = parse_chain(row.get("chain").and_then(|v| v.as_str()).unwrap_or(""))?;
-    Ok(Tier { name: name.to_string(), edits, chain })
+    let free_chain = match row.get("free_chain").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.is_empty() => parse_chain(raw)?,
+        _ => Vec::new(),
+    };
+    Ok(Tier { name: name.to_string(), edits, chain, free_chain })
+}
+
+/// The models a request is served by: a runway-funded one gets the tier's free chain, because a demo shows the app
+/// rather than the quality a credit buys. Everything else gets the tier's own chain.
+pub fn chain_for<'a>(tier: &'a Tier, funding: Option<&Funding>) -> &'a [ChainLink] {
+    match funding {
+        Some(Funding::Allowance(claim)) if claim.bucket == Bucket::Runway && !tier.free_chain.is_empty() => &tier.free_chain,
+        _ => &tier.chain,
+    }
 }
 
 /// How a request of `n` images on `tier` is paid, claiming allowance edits when an allowance covers it.
@@ -452,6 +467,40 @@ mod tests {
         ]);
         assert!(parse_chain("[]").is_err());
         assert!(parse_chain("gemini").is_err());
+    }
+
+    fn klein() -> ChainLink {
+        ChainLink { model: "@cf/black-forest-labs/flux-2-klein-4b".into(), quality: None }
+    }
+
+    fn runway_claim() -> Claim {
+        Claim { bucket: Bucket::Runway, period: "2026-11-27".into(), edits: 1 }
+    }
+
+    #[test]
+    fn a_runway_request_gets_the_free_chain_and_every_other_funding_gets_the_tier_chain() {
+        let tier = Tier {
+            name: STANDARD.into(),
+            edits: 1,
+            chain: vec![ChainLink { model: "gemini-nano-banana-2.1".into(), quality: None }],
+            free_chain: vec![klein()],
+        };
+        let premium = Claim { bucket: Bucket::Premium, period: "2026-11-24".into(), edits: 1 };
+        assert_eq!(chain_for(&tier, Some(&Funding::Allowance(runway_claim()))), &tier.free_chain[..]);
+        assert_eq!(chain_for(&tier, Some(&Funding::Allowance(premium))), &tier.chain[..]);
+        assert_eq!(chain_for(&tier, Some(&Funding::Credits(21))), &tier.chain[..]);
+        assert_eq!(chain_for(&tier, None), &tier.chain[..]);
+    }
+
+    #[test]
+    fn a_tier_without_a_free_chain_serves_its_own_chain_to_a_runway_request() {
+        let tier = Tier {
+            name: STANDARD.into(),
+            edits: 1,
+            chain: vec![klein()],
+            free_chain: Vec::new(),
+        };
+        assert_eq!(chain_for(&tier, Some(&Funding::Allowance(runway_claim()))), &tier.chain[..]);
     }
 
     #[test]

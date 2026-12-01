@@ -19,7 +19,7 @@ pub const KLEIN_4B: &str = "@cf/black-forest-labs/flux-2-klein-4b";
 pub const KLEIN_4B_MICRO_USD_PER_IMAGE: u64 = 1148;
 
 const SIDE: &str = "1024";
-const PROVIDER_NAME: &str = "workers-ai";
+pub const PROVIDER_NAME: &str = "workers-ai";
 
 /// Generates pictures through the Worker's `AI` binding. FLUX.2 models take their input only as multipart form data,
 /// which the binding receives as `{ multipart: { body, contentType } }`, so the call is made on the raw binding.
