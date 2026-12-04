@@ -1,45 +1,73 @@
 use worker::*;
 use crate::error::AppError;
 
-pub async fn check_and_acquire_lock(app_id: &str, user_id: &str, db: &D1Database) -> Result<()> {
-    // Try to insert a lock record - will fail if one already exists
-    let result = db
-        .prepare("INSERT INTO user_locks (app_id, user_id, acquired_at) VALUES (?, ?, datetime('now'))")
-        .bind(&[app_id.into(), user_id.into()])?
-        .run()
-        .await;
+/// What a per-person lock guards. A person runs one request of each kind at a time, and the kinds never wait on each
+/// other: a photo's ideas (an alias call) are asked for the moment a photo is picked, while a one-tap edit of that same
+/// photo starts at once, and sharing one lock refused the edit with a 429.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockScope {
+    Generation,
+    Alias,
+}
 
-    match result {
-        Ok(_) => Ok(()),
-        Err(_) => {
-            // Lock exists, check if it's stale (older than 60 seconds)
-            let stale_check = db
-                .prepare("DELETE FROM user_locks WHERE app_id = ? AND user_id = ? AND acquired_at < datetime('now', '-60 seconds')")
-                .bind(&[app_id.into(), user_id.into()])?
-                .run()
-                .await?;
-
-            if stale_check.meta().is_ok() && stale_check.meta().unwrap().is_some() && stale_check.meta().unwrap().unwrap().changes.unwrap_or(0) > 0 {
-                // Stale lock removed, try again
-                db.prepare("INSERT INTO user_locks (app_id, user_id, acquired_at) VALUES (?, ?, datetime('now'))")
-                    .bind(&[app_id.into(), user_id.into()])?
-                    .run()
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| worker::Error::from(AppError::RateLimitExceeded))
-            } else {
-                Err(worker::Error::from(AppError::RateLimitExceeded))
-            }
+impl LockScope {
+    fn key(self) -> &'static str {
+        match self {
+            LockScope::Generation => "generation",
+            LockScope::Alias => "alias",
         }
     }
 }
 
+/// Takes the person's lock for image and chat work, refusing with `RateLimitExceeded` while another such request runs.
+pub async fn check_and_acquire_lock(app_id: &str, user_id: &str, db: &D1Database) -> Result<()> {
+    acquire_scoped_lock(app_id, user_id, LockScope::Generation, db).await
+}
+
+/// Releases the lock `check_and_acquire_lock` took.
 pub async fn release_lock(app_id: &str, user_id: &str, db: &D1Database) -> Result<()> {
-    db.prepare("DELETE FROM user_locks WHERE app_id = ? AND user_id = ?")
-        .bind(&[app_id.into(), user_id.into()])?
+    release_scoped_lock(app_id, user_id, LockScope::Generation, db).await
+}
+
+/// Takes the person's lock of `scope`. A lock older than 60 seconds belongs to a request that died without releasing
+/// it, so it is taken over.
+pub async fn acquire_scoped_lock(app_id: &str, user_id: &str, scope: LockScope, db: &D1Database) -> Result<()> {
+    if insert_lock(app_id, user_id, scope, db).await.is_ok() {
+        return Ok(());
+    }
+    if !remove_stale_lock(app_id, user_id, scope, db).await? {
+        return Err(worker::Error::from(AppError::RateLimitExceeded));
+    }
+    insert_lock(app_id, user_id, scope, db)
+        .await
+        .map_err(|_| worker::Error::from(AppError::RateLimitExceeded))
+}
+
+/// Releases the person's lock of `scope`.
+pub async fn release_scoped_lock(app_id: &str, user_id: &str, scope: LockScope, db: &D1Database) -> Result<()> {
+    db.prepare("DELETE FROM user_locks WHERE app_id = ? AND user_id = ? AND scope = ?")
+        .bind(&[app_id.into(), user_id.into(), scope.key().into()])?
         .run()
         .await?;
     Ok(())
+}
+
+async fn insert_lock(app_id: &str, user_id: &str, scope: LockScope, db: &D1Database) -> Result<()> {
+    db.prepare("INSERT INTO user_locks (app_id, user_id, scope, acquired_at) VALUES (?, ?, ?, datetime('now'))")
+        .bind(&[app_id.into(), user_id.into(), scope.key().into()])?
+        .run()
+        .await
+        .map(|_| ())
+}
+
+/// True when a lock of `scope` older than 60 seconds was found and removed.
+async fn remove_stale_lock(app_id: &str, user_id: &str, scope: LockScope, db: &D1Database) -> Result<bool> {
+    let removed = db
+        .prepare("DELETE FROM user_locks WHERE app_id = ? AND user_id = ? AND scope = ? AND acquired_at < datetime('now', '-60 seconds')")
+        .bind(&[app_id.into(), user_id.into(), scope.key().into()])?
+        .run()
+        .await?;
+    Ok(removed.meta()?.and_then(|meta| meta.changes).unwrap_or(0) > 0)
 }
 
 pub async fn enforce_write_rate_limit(env: &Env, app_id: &str, user_id: &str, label: &str) -> std::result::Result<(), AppError> {

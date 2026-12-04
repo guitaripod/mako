@@ -13,7 +13,7 @@ use crate::ledgers::Ledgers;
 use crate::error::AppError;
 use crate::handlers::chat::{Provider, ANTHROPIC_MESSAGES_TAIL, ANTHROPIC_VERSION, OPENAI_CHAT_TAIL};
 use crate::providers::route::{Route, Routing};
-use crate::rate_limit::{check_and_acquire_lock, release_lock};
+use crate::rate_limit::{acquire_scoped_lock, release_scoped_lock, LockScope};
 
 /// Serves a chat request that names a server-side alias. The caller has already
 /// authenticated the user and applied the write rate limit; this resolves the
@@ -25,11 +25,11 @@ pub async fn handle(env: &Env, db: &D1Database, auth: &AuthedUser, body: &Value)
         .ok_or_else(|| AppError::BadRequest("Unknown alias".to_string()))?;
     check_images(&cfg, &request).map_err(AppError::BadRequest)?;
 
-    check_and_acquire_lock(&auth.app_id, &auth.user_id, db)
+    acquire_scoped_lock(&auth.app_id, &auth.user_id, LockScope::Alias, db)
         .await
         .map_err(|_| AppError::RateLimitExceeded)?;
     let outcome = run(env, db, auth, &request, &cfg).await;
-    let _ = release_lock(&auth.app_id, &auth.user_id, db).await;
+    let _ = release_scoped_lock(&auth.app_id, &auth.user_id, LockScope::Alias, db).await;
     outcome
 }
 
