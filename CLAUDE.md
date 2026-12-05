@@ -15,7 +15,8 @@ cargo test --lib
 npx wrangler dev
 npx wrangler deploy
 npx wrangler tail
-npx wrangler d1 execute openai-image-proxy --remote --file migrations/0XX_*.sql
+npx wrangler d1 migrations list openai-image-proxy --remote
+npx wrangler d1 migrations apply openai-image-proxy --remote
 npx wrangler secret put OPENAI_API_KEY
 ```
 - Secrets (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `LEDGER_VERIFY_SECRET`, `GOOGLE_PLAY_SERVICE_ACCOUNT`, ...) go in with `wrangler secret`, never config files. Never print them.
