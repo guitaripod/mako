@@ -10,6 +10,7 @@ use crate::credits::get_flat_capability_cost;
 use crate::ledgers::{Account, Ledgers};
 use crate::wallet::ops::Grant;
 use crate::wallet::Kind;
+use crate::realtime_billing;
 
 const CAPABILITY: &str = "realtime.translate";
 const DEFAULT_RATE_CREDITS: u32 = 1; // 1 credit per minute
@@ -46,12 +47,17 @@ struct StartResponse {
     reserved_minutes: i32,
     rate_credits: u32,
     balance: i32,
+    carry_seconds: i64,
 }
 
+/// A settle names the talk time either as whole minutes (builds before Midgar D56) or as seconds, with the seconds the
+/// connection stayed open when the build reports them.
 #[derive(Deserialize)]
 struct SettleRequest {
     session_id: String,
-    minutes_used: i32,
+    minutes_used: Option<i32>,
+    seconds_used: Option<i64>,
+    connected_seconds: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +66,7 @@ struct SettleResponse {
     minutes_charged: i32,
     refunded_credits: i32,
     balance: i32,
+    carry_seconds: i64,
 }
 
 pub async fn start(req: Request, ctx: RouteContext<()>) -> Result<Response> {
@@ -90,6 +97,10 @@ async fn start_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::Re
         return Err(AppError::BadRequest("language is required".to_string()));
     }
     let model = body.model.clone().unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    if !realtime_billing::has_room_today(&db, &auth.app_id).await {
+        console_log!("realtime ceiling reached for today; session for {} refused", auth.app_id);
+        return Err(AppError::RateLimitExceeded);
+    }
 
     let rate = get_flat_capability_cost(&auth.app_id, CAPABILITY, &db)
         .await
@@ -154,6 +165,7 @@ async fn start_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::Re
     ])?
     .run()
     .await?;
+    let carry_seconds = realtime_billing::carry_of(&db, &auth.app_id, &auth.user_id).await.unwrap_or(0);
 
     Response::from_json(&StartResponse {
         session_id,
@@ -164,6 +176,7 @@ async fn start_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::Re
         reserved_minutes,
         rate_credits: rate,
         balance: new_balance,
+        carry_seconds,
     })
     .map_err(AppError::from)
 }
@@ -179,7 +192,7 @@ async fn settle_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::R
 
     let row = db
         .prepare(
-            "SELECT rate_credits, reserved_credits, settled
+            "SELECT rate_credits, reserved_credits, settled, created_at
              FROM realtime_sessions WHERE id = ?1 AND app_id = ?2 AND user_id = ?3",
         )
         .bind(&[
@@ -196,20 +209,21 @@ async fn settle_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::R
     let rate = row.get("rate_credits").and_then(|v| v.as_i64()).unwrap_or(1).max(1) as i32;
 
     if already_settled {
-        return settled_noop(&ledgers, &auth.account).await;
+        return settled_noop(&ledgers, &auth.account, &db, &auth.app_id, &auth.user_id).await;
     }
 
-    let actual = body.minutes_used.max(0);
+    let connected = body.connected_seconds.unwrap_or_else(|| wall_seconds(&row)).clamp(0, realtime_billing::LONGEST_SESSION_SECONDS);
     let now = Utc::now().to_rfc3339();
 
     let claim = db
         .prepare(
-            "UPDATE realtime_sessions SET settled = 1, settled_at = ?, actual_minutes = ?
+            "UPDATE realtime_sessions SET settled = 1, settled_at = ?, actual_minutes = 0, actual_seconds = ?, connected_seconds = ?
              WHERE id = ? AND app_id = ? AND user_id = ? AND settled = 0",
         )
         .bind(&[
             now.into(),
-            actual.into(),
+            body.seconds_used.map(|s| (s.max(0) as f64).into()).unwrap_or(worker::wasm_bindgen::JsValue::NULL),
+            (connected as f64).into(),
             body.session_id.clone().into(),
             auth.app_id.clone().into(),
             auth.user_id.clone().into(),
@@ -218,64 +232,99 @@ async fn settle_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::R
         .await?;
     let won = claim.meta().ok().flatten().and_then(|m| m.changes).unwrap_or(0) > 0;
     if !won {
-        return settled_noop(&ledgers, &auth.account).await;
+        return settled_noop(&ledgers, &auth.account, &db, &auth.app_id, &auth.user_id).await;
     }
+    let (charged, carry_seconds) = match body.seconds_used {
+        Some(seconds) => match realtime_billing::add_talk_time(&db, &auth.app_id, &auth.user_id, seconds, rate as i64).await {
+            Ok((credits, carry)) => (credits as i32, carry),
+            Err(e) => {
+                unclaim(&db, &body.session_id).await;
+                return Err(e);
+            }
+        },
+        None => (body.minutes_used.unwrap_or(0).max(0) * rate, 0),
+    };
 
-    match bill_settlement(&ledgers, &auth.account, actual, rate, reserved_credits, &body.session_id).await {
+    match bill_settlement(&ledgers, &auth.account, charged, reserved_credits, &body.session_id).await {
         Ok((balance, refund)) => {
+            realtime_billing::count_connected(&db, &auth.app_id, connected).await;
             console_log!(
-                "realtime settle app={} minutes={} refund={} balance={}",
-                auth.app_id, actual, refund, balance
+                "realtime settle app={} credits={} connected_s={} refund={} balance={}",
+                auth.app_id, charged, connected, refund, balance
             );
             let _ = db
-                .prepare("UPDATE realtime_sessions SET refunded_credits = ? WHERE id = ?")
-                .bind(&[refund.into(), body.session_id.clone().into()])?
+                .prepare("UPDATE realtime_sessions SET actual_minutes = ?, refunded_credits = ? WHERE id = ?")
+                .bind(&[(charged / rate).into(), refund.into(), body.session_id.clone().into()])?
                 .run()
                 .await;
             Response::from_json(&SettleResponse {
                 settled: true,
-                minutes_charged: actual,
+                minutes_charged: charged / rate,
                 refunded_credits: refund,
                 balance,
+                carry_seconds,
             })
             .map_err(AppError::from)
         }
         Err(e) => {
-            if let Ok(stmt) = db
-                .prepare("UPDATE realtime_sessions SET settled = 0, settled_at = NULL, actual_minutes = NULL WHERE id = ?")
-                .bind(&[body.session_id.clone().into()])
-            {
-                let _ = stmt.run().await;
+            if let Some(seconds) = body.seconds_used {
+                let _ = realtime_billing::take_back_talk_time(&db, &auth.app_id, &auth.user_id, seconds, charged as i64, rate as i64).await;
             }
+            unclaim(&db, &body.session_id).await;
             Err(e)
         }
     }
 }
 
-async fn settled_noop(ledgers: &Ledgers<'_>, account: &Account) -> std::result::Result<Response, AppError> {
+/// Opens a claimed session again after its bill could not be made, so the client's retry settles it.
+async fn unclaim(db: &worker::D1Database, session_id: &str) {
+    if let Ok(stmt) = db
+        .prepare("UPDATE realtime_sessions SET settled = 0, settled_at = NULL, actual_minutes = NULL, actual_seconds = NULL, connected_seconds = NULL WHERE id = ?")
+        .bind(&[session_id.into()])
+    {
+        let _ = stmt.run().await;
+    }
+}
+
+/// How long a session has been open by the clock, for builds that do not report their connected time.
+fn wall_seconds(row: &Value) -> i64 {
+    row.get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|opened| (Utc::now() - opened.with_timezone(&Utc)).num_seconds())
+        .unwrap_or(0)
+}
+
+async fn settled_noop(
+    ledgers: &Ledgers<'_>,
+    account: &Account,
+    db: &worker::D1Database,
+    app_id: &str,
+    user_id: &str,
+) -> std::result::Result<Response, AppError> {
     let balance = ledgers.get_user_balance(account).await?;
+    let carry_seconds = realtime_billing::carry_of(db, app_id, user_id).await.unwrap_or(0);
     Response::from_json(&SettleResponse {
         settled: true,
         minutes_charged: 0,
         refunded_credits: 0,
         balance,
+        carry_seconds,
     })
     .map_err(AppError::from)
 }
 
-/// Bills the reported minutes against the up-front reservation: deducts the
+/// Bills the charged credits against the up-front reservation: deducts the
 /// remainder beyond the guard (floored at the available balance) when the
 /// session ran over, or refunds the unused guard when it ran under. Returns the
 /// resulting balance and the refunded amount.
 async fn bill_settlement(
     ledgers: &Ledgers<'_>,
     account: &Account,
-    actual: i32,
-    rate: i32,
+    charged: i32,
     reserved_credits: i32,
     session_id: &str,
 ) -> std::result::Result<(i32, i32), AppError> {
-    let charged = actual * rate;
     let mut balance = ledgers.get_user_balance(account).await?;
     let mut refund: i32 = 0;
     if charged > reserved_credits {
@@ -308,7 +357,8 @@ async fn bill_settlement(
 /// change tears down a warm session before its session id is known), or the
 /// app was killed/crashed/lost the network mid-`/start`. The 1-minute guard
 /// would otherwise stay charged for a session that never ran. Only sweeps rows
-/// older than a window no live session could survive (the client settles on
+/// older than the provider's one-hour session limit plus a margin, a window no
+/// live session could survive (the client settles on
 /// every leg teardown — background, language change, hang-up), and claims each
 /// row before refunding so it can never race a concurrent `/settle` into a
 /// double refund. Refund-only: it never deducts, so the worst case of an
@@ -316,7 +366,7 @@ async fn bill_settlement(
 pub async fn sweep_orphaned_reservations(env: &Env) -> std::result::Result<u32, AppError> {
     let db = env.d1("DB")?;
     let ledgers = Ledgers::new(env, &db);
-    let cutoff = (Utc::now() - Duration::hours(2)).to_rfc3339();
+    let cutoff = (Utc::now() - Duration::minutes(65)).to_rfc3339();
     let rows = db
         .prepare(
             "SELECT id, app_id, user_id, reserved_credits FROM realtime_sessions

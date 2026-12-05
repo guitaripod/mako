@@ -662,6 +662,7 @@ const USER_DATA_TABLES: &[&str] = &[
     "user_credits",
     "user_locks",
     "realtime_sessions",
+    "realtime_carry",
     "shared_playlists",
     "install_attributions",
     "purchase_attributions",
