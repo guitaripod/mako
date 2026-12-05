@@ -24,6 +24,29 @@ pub fn validate_api_key(req: &Request) -> Result<String, AppError> {
     Ok(api_key.to_string())
 }
 
+/// The header the gateway sets to `1` on test traffic: a simulator, debug, Xcode or TestFlight install, or a founder tool.
+pub const TEST_HEADER: &str = "X-Midgar-Test";
+
+/// True when the gateway marked the request as test traffic.
+pub fn is_test_request(req: &Request) -> bool {
+    req.headers().get(TEST_HEADER).ok().flatten().is_some_and(|v| v.trim() == "1")
+}
+
+/// Marks the user behind a test request once, so the business metrics leave its requests out. Writes nothing for a
+/// customer's request or a user already marked. Best-effort: a failed mark never fails the request.
+async fn mark_test_user(req: &Request, db: &D1Database, user_id: &str) {
+    if !is_test_request(req) || user_id.is_empty() {
+        return;
+    }
+    let marked = match db.prepare("UPDATE users SET test = 1 WHERE id = ?1 AND test = 0").bind(&[user_id.into()]) {
+        Ok(statement) => statement.run().await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = marked {
+        console_error!("test user mark failed: {:?}", e);
+    }
+}
+
 /// The tenant a request is for: `X-App-ID` (default `pixie`), accepted as either mako's `apps.app_id` or the
 /// registry slug and always returned as the `apps.app_id` every table stores.
 pub fn resolve_app_id(req: &Request) -> String {
@@ -134,7 +157,9 @@ pub async fn authenticate(req: &Request, db: &D1Database) -> Result<AuthedUser, 
     }
 
     let value = row.ok_or_else(|| AppError::Unauthorized("Invalid API key".to_string()))?;
-    Ok(authed_user_from(&value, app_id))
+    let user = authed_user_from(&value, app_id);
+    mark_test_user(req, db, &user.user_id).await;
+    Ok(user)
 }
 
 /// Authenticates by API key like `authenticate`, then looks at `X-Midgar-Token`. A valid token is recorded on
@@ -196,6 +221,7 @@ async fn authenticate_native(req: &Request, env: &Env, db: &D1Database, token: &
         .map_err(AppError::from)?
         .ok_or_else(|| AppError::Unauthorized("Invalid API key".to_string()))?;
     let mut user = authed_user_from(&row, app_id);
+    mark_test_user(req, db, &user.user_id).await;
     user.account = account;
     user.midgar = Some(caller);
     Ok(user)
