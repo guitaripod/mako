@@ -175,6 +175,47 @@ mod migration_030 {
         statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
     }
 
+    fn waiting(db: &Connection) -> Vec<(String, i64)> {
+        let mut statement = db.prepare("SELECT user_id, credits_waiting FROM wallet_links ORDER BY user_id").unwrap();
+        statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn pairs(expected: &[(&str, i64)]) -> Vec<(String, i64)> {
+        expected.iter().map(|(user, flag)| (user.to_string(), *flag)).collect()
+    }
+
+    #[test]
+    fn credits_waiting_follows_every_write_and_feeds_the_residue_index() {
+        let db = replay(true);
+        db.execute_batch(
+            "INSERT INTO user_credits (app_id, user_id, balance) VALUES ('app', 'a', 0), ('app', 'b', 5);
+             INSERT INTO wallet_links (app_id, user_id, midgar_id, state, linked_at) VALUES
+                 ('app', 'a', 'm1', 'linked', '2026-12-01'), ('app', 'b', 'm2', 'linked', '2026-12-02'), ('app', 'c', 'm3', 'moving', '2026-12-03');",
+        )
+        .unwrap();
+        assert_eq!(waiting(&db), pairs(&[("a", 0), ("b", 1), ("c", 0)]));
+        db.execute_batch(
+            "UPDATE user_credits SET balance = 3 WHERE user_id = 'a';
+             UPDATE user_credits SET balance = 0 WHERE user_id = 'b';
+             INSERT INTO user_credits (app_id, user_id, balance) VALUES ('app', 'c', 2);",
+        )
+        .unwrap();
+        assert_eq!(waiting(&db), pairs(&[("a", 1), ("b", 0), ("c", 1)]));
+        db.execute_batch(
+            "UPDATE user_credits SET balance = balance + 4 WHERE user_id = 'a';
+             UPDATE user_credits SET balance = balance - 6 WHERE user_id = 'a';
+             DELETE FROM user_credits WHERE user_id = 'c';",
+        )
+        .unwrap();
+        assert_eq!(waiting(&db), pairs(&[("a", 1), ("b", 0), ("c", 0)]));
+        db.execute_batch("UPDATE user_credits SET balance = 0 WHERE user_id = 'a';").unwrap();
+        assert_eq!(waiting(&db), pairs(&[("a", 0), ("b", 0), ("c", 0)]));
+
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::wallet::links::RESIDUE_CANDIDATES)).unwrap();
+        let steps: Vec<String> = plan.query_map([10], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+        assert!(steps.iter().any(|step| step.contains("idx_wallet_links_residue")), "{steps:?}");
+    }
+
     #[test]
     fn it_backfills_the_registry_slug_for_every_app() {
         let db = replay(false);

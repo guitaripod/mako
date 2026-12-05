@@ -153,15 +153,20 @@ pub async fn stale_moving(db: &impl D1Exec, cutoff: &str, limit: i64) -> Result<
     db.rows(&sql, &[cutoff.into(), limit.into()]).await?.iter().map(LinkRow::parse).collect()
 }
 
-/// Linked users whose frozen D1 row holds credits, or whose residue move was interrupted, oldest link first.
-pub async fn residue_candidates(db: &impl D1Exec, limit: i64) -> Result<Vec<Residue>, AppError> {
-    let sql = "SELECT l.app_id AS app_id, l.user_id AS user_id, l.midgar_id AS midgar_id, l.state AS state,
+/// The residue sweep's candidates, `?1` at most.
+pub(crate) const RESIDUE_CANDIDATES: &str = "SELECT l.app_id AS app_id, l.user_id AS user_id, l.midgar_id AS midgar_id, l.state AS state,
             l.moved_credits AS moved_credits, l.welcome_part AS welcome_part, l.residue_moves AS residue_moves,
             l.residue_pending AS residue_pending, COALESCE(c.balance, 0) AS balance, COALESCE(c.updated_at, '') AS stamp
          FROM wallet_links l LEFT JOIN user_credits c ON c.app_id = l.app_id AND c.user_id = l.user_id
-         WHERE l.state = 'linked' AND (COALESCE(c.balance, 0) > 0 OR l.residue_pending IS NOT NULL)
+         WHERE l.state = 'linked' AND (l.credits_waiting = 1 OR l.residue_pending IS NOT NULL)
+           AND (COALESCE(c.balance, 0) > 0 OR l.residue_pending IS NOT NULL)
          ORDER BY l.linked_at, l.user_id LIMIT ?1";
-    db.rows(sql, &[limit.into()])
+
+/// Linked users whose frozen D1 row holds credits, or whose residue move was interrupted, oldest link first. The
+/// `credits_waiting` term (kept by the triggers of migration 055) lets the partial index `idx_wallet_links_residue`
+/// hand over only those links, where the join alone read every linked user on each cron run.
+pub async fn residue_candidates(db: &impl D1Exec, limit: i64) -> Result<Vec<Residue>, AppError> {
+    db.rows(RESIDUE_CANDIDATES, &[limit.into()])
         .await?
         .iter()
         .map(|row| {
