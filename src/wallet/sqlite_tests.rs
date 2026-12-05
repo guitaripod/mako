@@ -155,7 +155,7 @@ mod migration_030 {
         let mut names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n.ends_with(".sql") && (include_wallet || n != FIRST_WALLET_MIGRATION))
+            .filter(|n| n.ends_with(".sql") && (include_wallet || n.as_str() < FIRST_WALLET_MIGRATION))
             .collect();
         names.sort();
         let db = Connection::open_in_memory().unwrap();
