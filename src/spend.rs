@@ -116,10 +116,10 @@ pub async fn refuse_anthropic_over_ceiling(env: &Env, db: &impl D1Exec, app_id: 
 }
 
 /// What `images` images from a Gemini image model cost at the standard 1K price, in millionths of a dollar, as Google's
-/// AI Studio pricing page listed them on 2026-11-15. A model not listed costs nothing here, and its requests still count.
+/// AI Studio pricing page listed them on 2026-12-09. A model not listed costs nothing here, and its requests still count.
 pub fn gemini_image_micro_usd(model: &str, images: u32) -> u64 {
     let each: u64 = match model {
-        "gemini-nano-banana-2.1" | "gemini-3.1-flash-lite-image" => 33_600,
+        "gemini-nano-banana-3" | "gemini-nano-banana-2.1" | "gemini-3.1-flash-lite-image" => 33_600,
         "gemini-3.1-flash-image" => 67_000,
         "gemini-3-pro-image" | "gemini-3-pro-image-preview" | "nano-banana-pro" => 134_000,
         "gemini-2.5-flash-image" => 39_000,
@@ -201,6 +201,7 @@ mod tests {
     #[test]
     fn gemini_images_cost_their_listed_price_and_unknown_models_nothing() {
         assert_eq!(gemini_image_micro_usd("gemini-nano-banana-2.1", 1), 33_600);
+        assert_eq!(gemini_image_micro_usd("gemini-nano-banana-3", 1), 33_600);
         assert_eq!(gemini_image_micro_usd("gemini-3.1-flash-image", 2), 134_000);
         assert_eq!(gemini_image_micro_usd("gemini-3-pro-image", 1), 134_000);
         assert_eq!(gemini_image_micro_usd("standard", 1), 0);

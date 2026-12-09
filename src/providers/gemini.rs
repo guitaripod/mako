@@ -58,6 +58,7 @@ impl ImageFailure {
 /// still sends rides the current flash model, so old app versions keep working.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeminiImageModel {
+    NanoBanana3,
     NanoBanana2,
     NanoBananaPro,
 }
@@ -65,6 +66,7 @@ pub enum GeminiImageModel {
 impl GeminiImageModel {
     pub fn from_model_id(model: &str) -> Option<Self> {
         match model {
+            "gemini-nano-banana-3" => Some(Self::NanoBanana3),
             "gemini-2.5-flash" | "gemini-2.5-flash-image-preview" | "gemini-2.5-flash-image"
             | "gemini-3.1-flash" | "gemini-3.1-flash-image" | "gemini-nano-banana-2.1" => Some(Self::NanoBanana2),
             "gemini-3-pro-image" | "gemini-3-pro-image-preview" | "nano-banana-pro" => Some(Self::NanoBananaPro),
@@ -72,20 +74,21 @@ impl GeminiImageModel {
         }
     }
 
-    /// The models to ask, newest first. Nano Banana 2.1 replaces Nano Banana 2 at half its
-    /// list price; 2 stays behind it for a request Google refuses on 2.1.
+    /// The models to ask, newest first. Nano Banana 3 lists at 2.1's price; 2.1 stays behind it
+    /// for a request Google refuses on 3.
     fn api_models(self) -> &'static [&'static str] {
         match self {
+            Self::NanoBanana3 => &["gemini-nano-banana-3", "gemini-nano-banana-2.1"],
             Self::NanoBanana2 => &["gemini-nano-banana-2.1", "gemini-3.1-flash-image"],
             Self::NanoBananaPro => &["gemini-3-pro-image"],
         }
     }
 
     /// Google's 1K list price × 3 × 100, rounded up, on the dearest model a request can
-    /// land on: Nano Banana 2 $0.067 → 21 (2.1 lists at $0.0336), Nano Banana Pro $0.134 → 41.
+    /// land on: Nano Banana 2 $0.067 → 21 (2.1 and 3 list at $0.0336), Nano Banana Pro $0.134 → 41.
     pub fn credits_per_image(self) -> u32 {
         match self {
-            Self::NanoBanana2 => 21,
+            Self::NanoBanana3 | Self::NanoBanana2 => 21,
             Self::NanoBananaPro => 41,
         }
     }
@@ -452,6 +455,13 @@ impl ImageProvider for GeminiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nano_banana_3_resolves_and_falls_back_to_2_1() {
+        assert_eq!(GeminiImageModel::from_model_id("gemini-nano-banana-3"), Some(GeminiImageModel::NanoBanana3));
+        assert_eq!(GeminiImageModel::NanoBanana3.api_models(), ["gemini-nano-banana-3", "gemini-nano-banana-2.1"]);
+        assert_eq!(GeminiImageModel::NanoBanana3.credits_per_image(), 21);
+    }
 
     #[test]
     fn legacy_and_current_flash_ids_resolve_to_nano_banana_2() {
