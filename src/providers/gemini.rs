@@ -74,11 +74,12 @@ impl GeminiImageModel {
         }
     }
 
-    /// The models to ask, newest first. Nano Banana 3 lists at 2.1's price; 2.1 stays behind it
-    /// for a request Google refuses on 3.
+    /// The models to ask, newest first. Nano Banana 3 is asked alone: the tier chain that sells it
+    /// (migration 056) already puts Nano Banana 2.1 behind it, and naming 2.1 here too asked 2.1
+    /// twice on a request Google refuses on 3.
     fn api_models(self) -> &'static [&'static str] {
         match self {
-            Self::NanoBanana3 => &["gemini-nano-banana-3", "gemini-nano-banana-2.1"],
+            Self::NanoBanana3 => &["gemini-nano-banana-3"],
             Self::NanoBanana2 => &["gemini-nano-banana-2.1", "gemini-3.1-flash-image"],
             Self::NanoBananaPro => &["gemini-3-pro-image"],
         }
@@ -457,10 +458,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nano_banana_3_resolves_and_falls_back_to_2_1() {
+    fn nano_banana_3_resolves_and_leaves_2_1_to_the_chain() {
         assert_eq!(GeminiImageModel::from_model_id("gemini-nano-banana-3"), Some(GeminiImageModel::NanoBanana3));
-        assert_eq!(GeminiImageModel::NanoBanana3.api_models(), ["gemini-nano-banana-3", "gemini-nano-banana-2.1"]);
+        assert_eq!(GeminiImageModel::NanoBanana3.api_models(), ["gemini-nano-banana-3"]);
         assert_eq!(GeminiImageModel::NanoBanana3.credits_per_image(), 21);
+    }
+
+    #[test]
+    fn pixie_standard_chain_asks_each_gemini_model_once() {
+        let migration = include_str!("../../migrations/056_pixie_nano_banana_3.sql");
+        let start = migration.find("'[").expect("056 sets a chain") + 1;
+        let end = migration[start..].find("]'").expect("056 closes its chain") + start + 1;
+        let chain: Vec<String> = serde_json::from_str(&migration[start..end]).expect("056's chain is JSON");
+        let asked: Vec<&str> = chain
+            .iter()
+            .filter_map(|link| GeminiImageModel::from_model_id(link.split(':').next().unwrap_or(link)))
+            .flat_map(|model| model.api_models().iter().copied())
+            .collect();
+        let mut once = asked.clone();
+        once.sort_unstable();
+        once.dedup();
+        assert_eq!(asked.len(), once.len(), "{asked:?}");
     }
 
     #[test]
