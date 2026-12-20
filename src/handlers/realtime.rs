@@ -11,6 +11,7 @@ use crate::ledgers::{Account, Ledgers};
 use crate::wallet::ops::Grant;
 use crate::wallet::Kind;
 use crate::realtime_billing;
+use crate::realtime_plan::{self, ActivePlan};
 
 const CAPABILITY: &str = "realtime.translate";
 const DEFAULT_RATE_CREDITS: u32 = 1; // 1 credit per minute
@@ -48,6 +49,9 @@ struct StartResponse {
     rate_credits: u32,
     balance: i32,
     carry_seconds: i64,
+    /// The minutes left in the caller's plan period, when the caller holds a plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_minutes_left: Option<u32>,
 }
 
 /// A settle names the talk time either as whole minutes (builds before Midgar D56) or as seconds, with the seconds the
@@ -67,6 +71,45 @@ struct SettleResponse {
     refunded_credits: i32,
     balance: i32,
     carry_seconds: i64,
+    /// The minutes left in the plan period that paid the session, when a plan paid it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_minutes_left: Option<u32>,
+}
+
+/// How a session's up-front guard was paid: minutes claimed from a plan period, or credits deducted from the balance.
+enum Reservation {
+    Plan { plan: ActivePlan, minutes: i32 },
+    Credits { minutes: i32, credits: u32 },
+}
+
+impl Reservation {
+    fn minutes(&self) -> i32 {
+        match self {
+            Reservation::Plan { minutes, .. } | Reservation::Credits { minutes, .. } => *minutes,
+        }
+    }
+
+    fn credits(&self) -> u32 {
+        match self {
+            Reservation::Plan { .. } => 0,
+            Reservation::Credits { credits, .. } => *credits,
+        }
+    }
+
+    fn period(&self) -> Option<&str> {
+        match self {
+            Reservation::Plan { plan, .. } => Some(plan.period.as_str()),
+            Reservation::Credits { .. } => None,
+        }
+    }
+}
+
+/// What a plan-paid session's settle did: the balance after it, the plan minutes given back, and the credits paid for
+/// talk the plan no longer covered.
+struct PlanBill {
+    balance: i32,
+    released: i32,
+    credits: i32,
 }
 
 pub async fn start(req: Request, ctx: RouteContext<()>) -> Result<Response> {
@@ -106,52 +149,22 @@ async fn start_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::Re
         .await
         .unwrap_or(DEFAULT_RATE_CREDITS)
         .max(1);
-    let balance = ledgers.get_user_balance(&auth.account).await?;
-    let affordable_minutes = balance / rate as i32;
-    if affordable_minutes < 1 {
-        ledgers.record_paywall_event(&auth.account, CAPABILITY, balance).await;
-        return Err(AppError::PaymentRequired(
-            format!("Insufficient credits. Need {} per minute, have {}.", rate, balance),
-            Some(balance),
-        ));
-    }
-    let reserved_minutes = RESERVE_GUARD_MINUTES.min(affordable_minutes);
-    let reserved_credits = reserved_minutes as u32 * rate;
     let session_id = Uuid::new_v4().to_string();
-
-    // Reserve up-front; settle refunds the unused remainder. Deduct BEFORE the
-    // mint so a session can never be opened without being paid for.
-    let new_balance = ledgers
-        .deduct_credits(&auth.account, reserved_credits, "realtime.translate reservation", &session_id)
-        .await
-    .map_err(AppError::from)?;
+    let plan = realtime_plan::active_plan(&ctx.env, &db, &auth).await;
+    let reservation = reserve(&db, &ledgers, &auth, plan.as_ref(), rate, &session_id).await?;
 
     let (client_secret, expires_at) = match mint_ephemeral(&ctx.env, &model, &body.language).await {
         Ok(m) => m,
         Err(e) => {
-            // No session was opened — give the reservation back.
-            let refund = Grant {
-                key: format!("refund:{session_id}"),
-                kind: Kind::Refund,
-                source: "usage",
-                amount: reserved_credits,
-                description: "realtime.translate mint failed",
-                reference: Some(&session_id),
-            };
-            if let Err(refund_err) = ledgers.grant(&auth.account, &refund).await {
-                console_log!(
-                    "realtime start: mint failed AND refund of {} credits failed for {}/{}: {:?}",
-                    reserved_credits, auth.app_id, auth.user_id, refund_err
-                );
-            }
+            give_back_reservation(&db, &ledgers, &auth, &reservation, &session_id).await;
             return Err(e);
         }
     };
 
     let now = Utc::now().to_rfc3339();
     db.prepare(
-        "INSERT INTO realtime_sessions (id, app_id, user_id, capability, rate_credits, reserved_minutes, reserved_credits, settled, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+        "INSERT INTO realtime_sessions (id, app_id, user_id, capability, rate_credits, reserved_minutes, reserved_credits, settled, created_at, plan_period)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     )
     .bind(&[
         session_id.clone().into(),
@@ -159,13 +172,19 @@ async fn start_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::Re
         auth.user_id.clone().into(),
         CAPABILITY.into(),
         rate.into(),
-        reserved_minutes.into(),
-        reserved_credits.into(),
+        reservation.minutes().into(),
+        reservation.credits().into(),
         now.into(),
+        reservation.period().map(Into::into).unwrap_or(worker::wasm_bindgen::JsValue::NULL),
     ])?
     .run()
     .await?;
     let carry_seconds = realtime_billing::carry_of(&db, &auth.app_id, &auth.user_id).await.unwrap_or(0);
+    let new_balance = ledgers.get_user_balance(&auth.account).await?;
+    let plan_minutes_left = match &plan {
+        Some(plan) => Some(realtime_plan::remaining(&db, plan, &auth.app_id).await),
+        None => None,
+    };
 
     Response::from_json(&StartResponse {
         session_id,
@@ -173,10 +192,11 @@ async fn start_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::Re
         expires_at,
         sdp_url: crate::providers::route::direct_url(&Provider::OpenAI, OPENAI_SDP_TAIL),
         model,
-        reserved_minutes,
+        reserved_minutes: reservation.minutes(),
         rate_credits: rate,
         balance: new_balance,
         carry_seconds,
+        plan_minutes_left,
     })
     .map_err(AppError::from)
 }
@@ -192,7 +212,7 @@ async fn settle_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::R
 
     let row = db
         .prepare(
-            "SELECT rate_credits, reserved_credits, settled, created_at
+            "SELECT rate_credits, reserved_minutes, reserved_credits, settled, created_at, plan_period
              FROM realtime_sessions WHERE id = ?1 AND app_id = ?2 AND user_id = ?3",
         )
         .bind(&[
@@ -207,6 +227,8 @@ async fn settle_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::R
     let already_settled = row.get("settled").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
     let reserved_credits = row.get("reserved_credits").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
     let rate = row.get("rate_credits").and_then(|v| v.as_i64()).unwrap_or(1).max(1) as i32;
+    let reserved_minutes = row.get("reserved_minutes").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let plan_period = row.get("plan_period").and_then(|v| v.as_str()).filter(|p| !p.is_empty()).map(str::to_string);
 
     if already_settled {
         return settled_noop(&ledgers, &auth.account, &db, &auth.app_id, &auth.user_id).await;
@@ -245,24 +267,37 @@ async fn settle_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::R
         None => (body.minutes_used.unwrap_or(0).max(0) * rate, 0),
     };
 
-    match bill_settlement(&ledgers, &auth.account, charged, reserved_credits, &body.session_id).await {
-        Ok((balance, refund)) => {
+    let billed = match plan_period.as_deref() {
+        Some(period) => bill_plan_settlement(&db, &ledgers, &auth.account, &auth.app_id, period, charged, rate, reserved_minutes, &body.session_id)
+            .await
+            .map(|bill| (bill.balance, bill.released, bill.credits)),
+        None => bill_settlement(&ledgers, &auth.account, charged, reserved_credits, &body.session_id)
+            .await
+            .map(|(balance, refund)| (balance, refund, charged)),
+    };
+    match billed {
+        Ok((balance, refund, credits)) => {
             realtime_billing::count_connected(&db, &auth.app_id, connected).await;
             console_log!(
-                "realtime settle app={} credits={} connected_s={} refund={} balance={}",
-                auth.app_id, charged, connected, refund, balance
+                "realtime settle app={} minutes={} plan={} credits={} connected_s={} refund={} balance={}",
+                auth.app_id, charged / rate, plan_period.is_some(), credits, connected, refund, balance
             );
             let _ = db
                 .prepare("UPDATE realtime_sessions SET actual_minutes = ?, refunded_credits = ? WHERE id = ?")
                 .bind(&[(charged / rate).into(), refund.into(), body.session_id.clone().into()])?
                 .run()
                 .await;
+            let plan_minutes_left = match plan_period.as_deref() {
+                Some(period) => realtime_plan::left_in(&db, &auth.app_id, period).await,
+                None => None,
+            };
             Response::from_json(&SettleResponse {
                 settled: true,
                 minutes_charged: charged / rate,
-                refunded_credits: refund,
+                refunded_credits: if plan_period.is_some() { 0 } else { refund },
                 balance,
                 carry_seconds,
+                plan_minutes_left,
             })
             .map_err(AppError::from)
         }
@@ -274,6 +309,119 @@ async fn settle_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::R
             Err(e)
         }
     }
+}
+
+/// Pays a session's guard: a minute of the caller's plan when it has one left, else credits from the balance. A caller
+/// with neither is refused with 402 and the paywall moment is recorded.
+async fn reserve(
+    db: &worker::D1Database,
+    ledgers: &Ledgers<'_>,
+    auth: &crate::auth::AuthedUser,
+    plan: Option<&ActivePlan>,
+    rate: u32,
+    session_id: &str,
+) -> std::result::Result<Reservation, AppError> {
+    if let Some(plan) = plan {
+        if realtime_plan::claim(db, &auth.app_id, plan, RESERVE_GUARD_MINUTES as u32).await? {
+            return Ok(Reservation::Plan { plan: plan.clone(), minutes: RESERVE_GUARD_MINUTES });
+        }
+    }
+    let balance = ledgers.get_user_balance(&auth.account).await?;
+    let affordable_minutes = balance / rate as i32;
+    if affordable_minutes < 1 {
+        ledgers.record_paywall_event(&auth.account, CAPABILITY, balance).await;
+        return Err(AppError::PaymentRequired(
+            format!("Insufficient credits. Need {} per minute, have {}.", rate, balance),
+            Some(balance),
+        ));
+    }
+    let minutes = RESERVE_GUARD_MINUTES.min(affordable_minutes);
+    let credits = minutes as u32 * rate;
+    ledgers
+        .deduct_credits(&auth.account, credits, "realtime.translate reservation", session_id)
+        .await
+        .map_err(AppError::from)?;
+    Ok(Reservation::Credits { minutes, credits })
+}
+
+/// Undoes a reservation whose session never opened: the plan minutes go back to their period, the credits to the
+/// balance.
+async fn give_back_reservation(
+    db: &worker::D1Database,
+    ledgers: &Ledgers<'_>,
+    auth: &crate::auth::AuthedUser,
+    reservation: &Reservation,
+    session_id: &str,
+) {
+    match reservation {
+        Reservation::Plan { plan, minutes } => {
+            if let Err(e) = realtime_plan::release(db, &auth.app_id, &plan.period, *minutes as u32).await {
+                console_log!("realtime start: mint failed AND {} plan minutes were not given back for {}: {:?}", minutes, auth.app_id, e);
+            }
+        }
+        Reservation::Credits { credits, .. } => {
+            let refund = Grant {
+                key: format!("refund:{session_id}"),
+                kind: Kind::Refund,
+                source: "usage",
+                amount: *credits,
+                description: "realtime.translate mint failed",
+                reference: Some(session_id),
+            };
+            if let Err(refund_err) = ledgers.grant(&auth.account, &refund).await {
+                console_log!(
+                    "realtime start: mint failed AND refund of {} credits failed for {}/{}: {:?}",
+                    credits, auth.app_id, auth.user_id, refund_err
+                );
+            }
+        }
+    }
+}
+
+/// Bills a plan-paid session: its talk minutes come from the plan period that paid its guard, an unused guard goes
+/// back to the period, and minutes the period no longer covers are paid in credits as far as the balance goes. When the
+/// credits cannot be taken, the minutes taken from the plan go back before the error returns, so the client's retry
+/// bills the session once.
+#[allow(clippy::too_many_arguments)]
+async fn bill_plan_settlement(
+    db: &worker::D1Database,
+    ledgers: &Ledgers<'_>,
+    account: &Account,
+    app_id: &str,
+    period: &str,
+    charged: i32,
+    rate: i32,
+    reserved_minutes: i32,
+    session_id: &str,
+) -> std::result::Result<PlanBill, AppError> {
+    let minutes = charged / rate.max(1);
+    if minutes <= reserved_minutes {
+        let released = reserved_minutes - minutes;
+        realtime_plan::release(db, app_id, period, released.max(0) as u32).await?;
+        let balance = ledgers.get_user_balance(account).await?;
+        return Ok(PlanBill { balance, released, credits: 0 });
+    }
+    let extra = (minutes - reserved_minutes) as u32;
+    let taken = realtime_plan::take_up_to(db, app_id, period, extra).await?;
+    let over = (extra - taken) as i32 * rate.max(1);
+    let mut balance = match ledgers.get_user_balance(account).await {
+        Ok(balance) => balance,
+        Err(e) => {
+            let _ = realtime_plan::release(db, app_id, period, taken).await;
+            return Err(e.into());
+        }
+    };
+    let pay = over.min(balance.max(0)) as u32;
+    if pay > 0 {
+        match ledgers.deduct_credits_keyed(account, pay, "realtime.translate", session_id, &format!("settle:{session_id}")).await {
+            Ok(after) => balance = after,
+            Err(e) => {
+                let _ = realtime_plan::release(db, app_id, period, taken).await;
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(PlanBill { balance, released: 0, credits: pay as i32 })
 }
 
 /// Opens a claimed session again after its bill could not be made, so the client's retry settles it.
@@ -310,6 +458,7 @@ async fn settled_noop(
         refunded_credits: 0,
         balance,
         carry_seconds,
+        plan_minutes_left: None,
     })
     .map_err(AppError::from)
 }
@@ -369,7 +518,7 @@ pub async fn sweep_orphaned_reservations(env: &Env) -> std::result::Result<u32, 
     let cutoff = (Utc::now() - Duration::minutes(65)).to_rfc3339();
     let rows = db
         .prepare(
-            "SELECT id, app_id, user_id, reserved_credits FROM realtime_sessions
+            "SELECT id, app_id, user_id, reserved_minutes, reserved_credits, plan_period FROM realtime_sessions
              WHERE settled = 0 AND created_at < ?1 LIMIT 200",
         )
         .bind(&[cutoff.into()])?
@@ -383,6 +532,8 @@ pub async fn sweep_orphaned_reservations(env: &Env) -> std::result::Result<u32, 
         let app_id = row.get("app_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let user_id = row.get("user_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let reserved = row.get("reserved_credits").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let reserved_minutes = row.get("reserved_minutes").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u32;
+        let plan_period = row.get("plan_period").and_then(|v| v.as_str()).filter(|p| !p.is_empty()).map(str::to_string);
         if id.is_empty() {
             continue;
         }
@@ -401,7 +552,25 @@ pub async fn sweep_orphaned_reservations(env: &Env) -> std::result::Result<u32, 
             continue;
         }
 
-        if reserved > 0 {
+        if let Some(period) = plan_period {
+            match realtime_plan::release(&db, &app_id, &period, reserved_minutes).await {
+                Ok(()) => {
+                    let _ = db
+                        .prepare("UPDATE realtime_sessions SET refunded_credits = ?1 WHERE id = ?2")
+                        .bind(&[(reserved_minutes as i32).into(), id.clone().into()])?
+                        .run()
+                        .await;
+                }
+                Err(_) => {
+                    let _ = db
+                        .prepare("UPDATE realtime_sessions SET settled = 0, settled_at = NULL, actual_minutes = NULL WHERE id = ?1")
+                        .bind(&[id.clone().into()])?
+                        .run()
+                        .await;
+                    continue;
+                }
+            }
+        } else if reserved > 0 {
             let orphan = Grant {
                 key: format!("sweep:{id}"),
                 kind: Kind::Refund,

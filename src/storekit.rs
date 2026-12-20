@@ -44,11 +44,19 @@ pub struct LedgerTransaction {
 }
 
 /// One active entitlement as the ledger's entitlement routes answer it: the registry app and the registry name of
-/// the entitlement (null for a product the registry does not name).
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+/// the entitlement (null for a product the registry does not name), and for a subscription the product, the original
+/// transaction and the end of the period it is in.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct LedgerEntitlement {
     pub app: String,
     pub entitlement: Option<String>,
+    #[serde(default)]
+    pub product_id: Option<String>,
+    #[serde(default)]
+    pub original_transaction_id: Option<String>,
+    #[serde(default)]
+    pub expires_date: Option<i64>,
 }
 
 /// True when the tenant's own entitlement is among the active ones. An entitlement of another app never counts.

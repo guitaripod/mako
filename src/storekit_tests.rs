@@ -294,7 +294,7 @@ fn a_purchase_row_in_any_final_status_counts_as_settled() {
 }
 
 fn entitlement(app: &str, name: Option<&str>) -> LedgerEntitlement {
-    LedgerEntitlement { app: app.to_string(), entitlement: name.map(str::to_string) }
+    LedgerEntitlement { app: app.to_string(), entitlement: name.map(str::to_string), ..Default::default() }
 }
 
 #[test]
@@ -309,13 +309,18 @@ fn only_the_tenants_own_entitlement_grants_premium() {
 #[test]
 fn the_entitlement_answer_is_a_list_only_when_the_ledger_says_200() {
     let body = json!({ "midgarId": MIDGAR, "environment": "Sandbox", "serverTime": 1, "entitlements": [
-        { "app": "psywave", "entitlement": "pro", "productId": "com.marcusziade.psywave.pro.monthly", "kind": "subscription" },
+        { "app": "psywave", "entitlement": "pro", "productId": "com.marcusziade.psywave.pro.monthly", "kind": "subscription",
+          "originalTransactionId": "2000000000000001", "expiresDate": 1_797_766_429_000_i64 },
         { "app": "embr", "entitlement": null, "productId": "com.guitaripod.embr.unlock", "kind": "non_consumable" }
     ] });
-    assert_eq!(
-        entitlements_from_answer(200, &body),
-        Ok(vec![entitlement("psywave", Some("pro")), entitlement("embr", None)])
-    );
+    let subscription = LedgerEntitlement {
+        product_id: Some("com.marcusziade.psywave.pro.monthly".to_string()),
+        original_transaction_id: Some("2000000000000001".to_string()),
+        expires_date: Some(1_797_766_429_000),
+        ..entitlement("psywave", Some("pro"))
+    };
+    let unlock = LedgerEntitlement { product_id: Some("com.guitaripod.embr.unlock".to_string()), ..entitlement("embr", None) };
+    assert_eq!(entitlements_from_answer(200, &body), Ok(vec![subscription, unlock]));
     assert!(matches!(entitlements_from_answer(401, &body), Err(VerifyFailure::Unavailable(_))));
     assert!(matches!(entitlements_from_answer(404, &json!({})), Err(VerifyFailure::Unavailable(_))));
     assert!(matches!(entitlements_from_answer(200, &json!({ "entitlements": "nope" })), Err(VerifyFailure::Unavailable(_))));

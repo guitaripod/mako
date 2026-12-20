@@ -178,18 +178,19 @@ mod tests {
     }
 
     #[test]
-    fn psybeam_has_a_five_dollar_ceiling_and_stops_at_it() {
+    fn psybeam_has_a_twenty_dollar_ceiling_and_stops_at_it() {
         let d1 = LocalD1::migrated();
-        assert_eq!(block_on(tenant_ceiling(&d1, "psybeam")).unwrap(), Some(5_000_000));
-        assert_eq!(block_on(tenant_ceiling(&d1, "psybeam")).unwrap(), Some(5_000_000));
+        assert_eq!(block_on(tenant_ceiling(&d1, "psybeam")).unwrap(), Some(20_000_000));
         assert_eq!(block_on(tenant_ceiling(&d1, "pixie")).unwrap(), None);
         assert!(block_on(has_room_today(&d1, "psybeam")));
-        for _ in 0..3 {
+        for _ in 0..9 {
             block_on(count_connected(&d1, "psybeam", 3_600));
         }
+        assert!(block_on(has_room_today(&d1, "psybeam")));
+        block_on(count_connected(&d1, "psybeam", 3_600));
         assert!(!block_on(has_room_today(&d1, "psybeam")));
         assert!(block_on(has_room_today(&d1, "pixie")));
         let day = day_of(Utc::now());
-        assert_eq!(block_on(crate::spend::spent(&d1, "openai", &day)).unwrap(), 6_660_000);
+        assert_eq!(block_on(crate::spend::spent(&d1, "openai", &day)).unwrap(), 22_200_000);
     }
 }

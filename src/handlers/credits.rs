@@ -88,7 +88,14 @@ pub async fn get_balance(req: Request, ctx: RouteContext<()>) -> Result<Response
         Err(e) => return crate::error::wallet_outage_response(e),
     };
 
-    let weekly = crate::handlers::chat_alias::weekly_balances(&db, &auth.app_id, &auth.user_id).await;
+    let mut weekly = crate::handlers::chat_alias::weekly_balances(&db, &auth.app_id, &auth.user_id).await;
+    if let Some(plan) = crate::realtime_plan::active_plan(&env, &db, &auth).await {
+        let remaining = crate::realtime_plan::remaining(&db, &plan, &auth.app_id).await;
+        weekly.get_or_insert_with(std::collections::BTreeMap::new).insert(
+            crate::realtime_plan::ALLOWANCE_KEY.to_string(),
+            crate::handlers::chat_alias::WeeklyBalance { limit: plan.limit, remaining, resets_at: plan.resets_at },
+        );
+    }
     let edits = match crate::edits::EditPricing::load(&db, &auth.app_id).await {
         Ok(Some(pricing)) => Some(crate::edits::summary(&env, &db, &auth, &pricing, balance, chrono::Utc::now()).await),
         _ => None,
@@ -1049,7 +1056,7 @@ pub async fn is_premium_user(env: &Env, db: &worker::D1Database, auth: &auth::Au
 }
 
 /// The Midgar ID whose purchases count for this caller: the verified token's, else the wallet the account is linked to.
-fn premium_midgar_id(auth: &auth::AuthedUser) -> Option<&str> {
+pub(crate) fn premium_midgar_id(auth: &auth::AuthedUser) -> Option<&str> {
     auth.midgar.as_ref().map(|caller| caller.midgar_id.as_str()).or_else(|| auth.account.midgar_id())
 }
 
@@ -1078,7 +1085,7 @@ async fn ledger_grants_premium(env: &Env, app_id: &str, midgar_id: &str, also_to
 /// The caller's other ids whose purchases are theirs too: the mako user id, which app builds from before MidgarStore
 /// wrote into the `appAccountToken` of every purchase. The ledger, which gets every renewal from Apple, counts those
 /// subscriptions under that token. Only a UUID can be a token.
-fn premium_tokens(user_id: &str, midgar_id: &str) -> Vec<String> {
+pub(crate) fn premium_tokens(user_id: &str, midgar_id: &str) -> Vec<String> {
     if user_id.eq_ignore_ascii_case(midgar_id) || uuid::Uuid::parse_str(user_id).is_err() {
         return Vec::new();
     }
