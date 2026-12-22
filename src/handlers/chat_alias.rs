@@ -388,7 +388,7 @@ async fn call_provider(
         }
     };
     route.apply(&headers)?;
-    let value = post_json(&route.url, headers, &body, label, is_anthropic).await?;
+    let value = post_json(&route.url, headers, &body.to_string(), label, is_anthropic).await?;
     let parsed = match provider {
         Provider::Gemini => parse_gemini_reply(&value),
         Provider::OpenAI => parse_openai_reply(&value),
@@ -412,14 +412,14 @@ fn reply_error(error: ReplyError) -> AppError {
 pub(crate) async fn post_json(
     url: &str,
     headers: Headers,
-    body: &Value,
+    body: &str,
     label: &str,
     transient_statuses_back_off: bool,
 ) -> Result<Value, AppError> {
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
-        .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body.to_string())));
+        .with_body(Some(worker::wasm_bindgen::JsValue::from_str(body)));
     let request = Request::new_with_init(url, &init)?;
     let mut resp = Fetch::Request(request).send().await?;
 

@@ -1,7 +1,8 @@
 //! One structured answer from Claude for another Midgar service: the caller brings the prompt and the schema, mako the
 //! key, the model, the price list and the ceilings. Nobody is charged credits for it.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 /// The secret the Bug Board presents to `/internal/messages`. It can spend that share of the day's model money and
@@ -23,7 +24,9 @@ pub struct Ask {
     pub share: String,
     pub system: String,
     pub content: Vec<Value>,
-    pub schema: Value,
+    /// Kept as it was written, because Claude fills the fields in the schema's order and `Value` would sort them: a
+    /// judgement has to come after what it is about.
+    pub schema: Box<RawValue>,
     pub max_tokens: u32,
     pub effort: String,
 }
@@ -44,7 +47,7 @@ pub fn check(ask: &Ask) -> Result<(), String> {
     if ask.content.is_empty() || ask.content.len() > MAX_BLOCKS || !ask.content.iter().all(is_block) {
         return Err("content must be text and pictures by https link".to_string());
     }
-    if !ask.schema.is_object() {
+    if !ask.schema.get().starts_with('{') {
         return Err("schema must be a JSON Schema".to_string());
     }
     if ask.max_tokens == 0 || ask.max_tokens > MAX_TOKENS {
@@ -64,14 +67,36 @@ fn is_block(block: &Value) -> bool {
     }
 }
 
+#[derive(Serialize)]
+struct Body<'a> {
+    model: &'static str,
+    max_tokens: u32,
+    system: &'a str,
+    messages: Value,
+    output_config: OutputConfig<'a>,
+}
+
+#[derive(Serialize)]
+struct OutputConfig<'a> {
+    effort: &'a str,
+    format: Format<'a>,
+}
+
+#[derive(Serialize)]
+struct Format<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    schema: &'a RawValue,
+}
+
 /// The Messages API body. Thinking stays at the model's own default, adaptive, and the effort is always named.
-pub fn body(ask: &Ask) -> Value {
-    json!({
-        "model": MODEL,
-        "max_tokens": ask.max_tokens,
-        "system": ask.system,
-        "messages": [{ "role": "user", "content": ask.content }],
-        "output_config": { "effort": ask.effort, "format": { "type": "json_schema", "schema": ask.schema } },
+pub fn body(ask: &Ask) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&Body {
+        model: MODEL,
+        max_tokens: ask.max_tokens,
+        system: &ask.system,
+        messages: json!([{ "role": "user", "content": ask.content }]),
+        output_config: OutputConfig { effort: &ask.effort, format: Format { kind: "json_schema", schema: &ask.schema } },
     })
 }
 
@@ -122,13 +147,24 @@ mod tests {
     #[test]
     fn a_whole_ask_becomes_a_messages_body_with_its_effort_and_schema() {
         assert_eq!(check(&ask()), Ok(()));
-        let body = body(&ask());
+        let body: Value = serde_json::from_str(&body(&ask()).unwrap()).unwrap();
         assert_eq!(body["model"], MODEL);
         assert_eq!(body["output_config"], json!({ "effort": "medium", "format": { "type": "json_schema", "schema": { "type": "object" } } }));
         assert_eq!(body["messages"][0]["content"][1]["text"], "It stops.");
         for forbidden in ["temperature", "tools", "tool_choice", "thinking"] {
             assert!(body.get(forbidden).is_none(), "{forbidden}");
         }
+    }
+
+    #[test]
+    fn the_schema_reaches_the_model_in_the_order_it_was_written() {
+        let schema = r#"{"type":"object","properties":{"title":{"type":"string"},"reply":{"type":"string"},"choices":{"type":"array"}}}"#;
+        let ask: Ask = serde_json::from_str(&format!(
+            r#"{{"share":"bug-board","system":"You help.","content":[{{"type":"text","text":"It stops."}}],"schema":{schema},"max_tokens":8000,"effort":"medium"}}"#
+        ))
+        .unwrap();
+        assert_eq!(check(&ask), Ok(()));
+        assert!(body(&ask).unwrap().contains(schema));
     }
 
     #[test]
@@ -145,7 +181,7 @@ mod tests {
             |ask| ask.content = vec![json!({ "type": "text", "text": "" })],
             |ask| ask.content = vec![json!({ "type": "image", "source": { "type": "url", "url": "http://10.0.0.1/" } })],
             |ask| ask.content = vec![json!({ "type": "tool_result" })],
-            |ask| ask.schema = json!("text"),
+            |ask| ask.schema = RawValue::from_string("\"text\"".to_string()).unwrap(),
             |ask| ask.max_tokens = 0,
             |ask| ask.effort = "max".to_string(),
         ];

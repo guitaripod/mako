@@ -22,10 +22,10 @@ pub async fn answer(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
 
 async fn answer_inner(req: &mut Request, env: &Env) -> std::result::Result<Value, AppError> {
     internal::require(req, env, internal_messages::BOARD_SECRET)?;
-    let ask: Ask = req.json().await.map_err(|_| AppError::BadRequest("The body is not an ask.".to_string()))?;
+    let ask: Ask = serde_json::from_str(&req.text().await?).map_err(|_| unreadable("The body"))?;
     internal_messages::check(&ask).map_err(AppError::BadRequest)?;
     if crate::mock::enabled(env) {
-        return Ok(crate::chat_alias::sample_for_schema(&ask.schema));
+        return serde_json::from_str(ask.schema.get()).map(|schema| crate::chat_alias::sample_for_schema(&schema)).map_err(|_| unreadable("The schema"));
     }
     let db = env.d1("DB")?;
     let ceiling = internal_messages::ceiling_of(&ask.share).unwrap_or(0);
@@ -41,6 +41,10 @@ async fn answer_inner(req: &mut Request, env: &Env) -> std::result::Result<Value
     })
 }
 
+fn unreadable(what: &str) -> AppError {
+    AppError::BadRequest(format!("{} is not JSON of the right shape.", what))
+}
+
 /// The share's name stands where a tenant's would. No tenant has it, so a gateway in between would keep no log.
 async fn ask_claude(env: &Env, db: &D1Database, ask: &Ask) -> std::result::Result<Value, AppError> {
     let secret = Provider::Anthropic.secret_name();
@@ -51,5 +55,6 @@ async fn ask_claude(env: &Env, db: &D1Database, ask: &Ask) -> std::result::Resul
     headers.set("x-api-key", &api_key)?;
     headers.set("anthropic-version", ANTHROPIC_VERSION)?;
     route.apply(&headers)?;
-    post_json(&route.url, headers, &internal_messages::body(ask), "Bug Board", true).await
+    let body = internal_messages::body(ask).map_err(|_| unreadable("The ask"))?;
+    post_json(&route.url, headers, &body, "Bug Board", true).await
 }
