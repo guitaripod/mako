@@ -135,7 +135,7 @@ pub async fn open_new_account_on_device(db: &D1Database, app_id: &str, user_id: 
     Ok(false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::edits::{runway_phase, RunwayPhase};

@@ -165,7 +165,7 @@ pub async fn count_anthropic(db: &impl D1Exec, app_id: &str, prices: (f64, f64),
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::wallet::testing::LocalD1;

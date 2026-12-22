@@ -209,7 +209,7 @@ pub async fn take_up_to(db: &impl D1Exec, app_id: &str, period: &str, minutes: u
     Ok(0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::wallet::testing::LocalD1;

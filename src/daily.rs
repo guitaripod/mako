@@ -40,7 +40,7 @@ pub async fn count(db: &impl D1Exec, app_id: &str, user_id: &str, alias: &str, d
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::wallet::testing::LocalD1;

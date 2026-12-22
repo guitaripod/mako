@@ -116,7 +116,7 @@ pub async fn count_connected(db: &impl D1Exec, app_id: &str, connected_seconds: 
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::wallet::testing::LocalD1;

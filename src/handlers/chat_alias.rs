@@ -482,7 +482,7 @@ pub async fn weekly_balances(
     Some(buckets)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::retry_target_was_settled;
     use crate::wallet::testing::LocalD1;
