@@ -91,18 +91,28 @@ pub async fn anthropic_has_room(db: &impl D1Exec, app_id: &str, day: &str, share
     }
 }
 
+/// Whether a Midgar service may make an Anthropic call of its own (`internal_messages.rs`): its share is under its
+/// ceiling, and the day's total leaves the last quarter of the shared ceiling to what people paid for.
+pub async fn share_has_room(db: &impl D1Exec, share: &str, day: &str, own_ceiling: u64, shared_ceiling: u64) -> Result<bool, AppError> {
+    Ok(has_room(db, ANTHROPIC, day, shared_ceiling / 4 * 3).await? && has_room(db, &tenant_share(ANTHROPIC, share), day, own_ceiling).await?)
+}
+
 /// Adds an answered Anthropic call to the day's total and to the tenant's own share of it.
 pub async fn add_anthropic(db: &impl D1Exec, app_id: &str, day: &str, micro_usd: u64) -> Result<(), AppError> {
     add(db, ANTHROPIC, day, micro_usd).await?;
     add(db, &tenant_share(ANTHROPIC, app_id), day, micro_usd).await
 }
 
+/// The day's ceiling across every caller, as this worker is configured.
+pub fn anthropic_ceiling(env: &Env) -> u64 {
+    ceiling_micro_usd(env.var(ANTHROPIC_CEILING_VAR).ok().map(|value| value.to_string()).as_deref())
+}
+
 /// Refuses an Anthropic call with the rate-limit error once today's Anthropic spend, or this tenant's share of it,
 /// has reached its ceiling. A count that cannot be read lets the call through: a storage fault must not turn off a
 /// paid feature.
 pub async fn refuse_anthropic_over_ceiling(env: &Env, db: &impl D1Exec, app_id: &str) -> Result<(), AppError> {
-    let ceiling = ceiling_micro_usd(env.var(ANTHROPIC_CEILING_VAR).ok().map(|value| value.to_string()).as_deref());
-    match anthropic_has_room(db, app_id, &day_of(Utc::now()), ceiling).await {
+    match anthropic_has_room(db, app_id, &day_of(Utc::now()), anthropic_ceiling(env)).await {
         Ok(true) => Ok(()),
         Ok(false) => {
             console_log!("Anthropic spend ceiling reached for today; call for {} refused", app_id);
@@ -269,6 +279,23 @@ mod tests {
         block_on(add_anthropic(&d1, "dreameater", "2026-11-13", 1_250_000)).unwrap();
         assert!(!room("dreameater"));
         assert!(block_on(anthropic_has_room(&d1, "crucible", "2026-11-14", 2_000_000)).unwrap());
+    }
+
+    #[test]
+    fn a_service_stops_at_its_share_and_leaves_the_last_quarter_to_paid_calls() {
+        let d1 = LocalD1::migrated();
+        let room = || block_on(share_has_room(&d1, "bug-board", "2026-12-22", 500_000, 2_000_000)).unwrap();
+        assert!(room());
+        block_on(add_anthropic(&d1, "bug-board", "2026-12-22", 499_999)).unwrap();
+        assert!(room());
+        block_on(add_anthropic(&d1, "bug-board", "2026-12-22", 1)).unwrap();
+        assert!(!room());
+        assert!(block_on(anthropic_has_room(&d1, "dreameater", "2026-12-22", 2_000_000)).unwrap());
+
+        let busy = LocalD1::migrated();
+        block_on(add_anthropic(&busy, "dreameater", "2026-12-22", 1_500_000)).unwrap();
+        assert!(!block_on(share_has_room(&busy, "bug-board", "2026-12-22", 500_000, 2_000_000)).unwrap());
+        assert!(block_on(anthropic_has_room(&busy, "dreameater", "2026-12-22", 2_000_000)).unwrap());
     }
 
     #[test]

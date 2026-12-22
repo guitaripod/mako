@@ -20,3 +20,4 @@ pub mod realtime;
 pub mod refunds;
 pub mod shared_playlists;
 pub mod wallet_internal;
+pub mod internal_messages;

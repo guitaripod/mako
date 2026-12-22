@@ -409,7 +409,7 @@ fn reply_error(error: ReplyError) -> AppError {
     }
 }
 
-async fn post_json(
+pub(crate) async fn post_json(
     url: &str,
     headers: Headers,
     body: &Value,

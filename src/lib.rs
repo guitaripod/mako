@@ -27,6 +27,7 @@ mod redact;
 mod tenant;
 mod ledgers;
 mod internal;
+mod internal_messages;
 mod spend;
 mod realtime_billing;
 mod realtime_plan;
@@ -193,6 +194,7 @@ Privacy Policy: /privacy-policy"#)
         .post_async("/internal/wallet/refund", handlers::wallet_internal::refund)
         .post_async("/internal/wallet/erase_all", handlers::wallet_internal::erase_all)
         .post_async("/internal/wallet/merge", handlers::wallet_internal::merge)
+        .post_async("/internal/messages", handlers::internal_messages::answer)
         .run(req, env)
         .await
 }
