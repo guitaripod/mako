@@ -4,6 +4,7 @@ use worker::Result;
 use super::{provider_for, CostEstimate, ImageProvider, ProviderFeatures, ProviderResponse, UnifiedEditRequest, UnifiedImageRequest};
 use crate::edits::ChainLink;
 use crate::tenant::TenantPolicy;
+use crate::watch::Watcher;
 
 /// A tier's models tried in order (migration 035): the next one answers when one is unavailable (billing, outage,
 /// a lost reply) or makes no image, so one provider's bad day or stricter filter does not fail the person. A request
@@ -44,10 +45,10 @@ fn pick_error(errors: Vec<worker::Error>) -> worker::Error {
 
 #[async_trait(?Send)]
 impl ImageProvider for ChainProvider {
-    async fn generate_image(&self, request: &UnifiedImageRequest) -> Result<ProviderResponse> {
+    async fn generate_image(&self, request: &UnifiedImageRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
         let mut errors = Vec::new();
         for (model, provider) in &self.links {
-            match provider.generate_image(request).await {
+            match provider.generate_image(request, watcher).await {
                 Ok(mut response) => {
                     response.served_by = response.served_by.or_else(|| Some(model.clone()));
                     return Ok(response);
@@ -62,10 +63,10 @@ impl ImageProvider for ChainProvider {
         Err(pick_error(errors))
     }
 
-    async fn edit_image(&self, request: &UnifiedEditRequest) -> Result<ProviderResponse> {
+    async fn edit_image(&self, request: &UnifiedEditRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
         let mut errors = Vec::new();
         for (model, provider) in &self.links {
-            match provider.edit_image(request).await {
+            match provider.edit_image(request, watcher).await {
                 Ok(mut response) => {
                     response.served_by = response.served_by.or_else(|| Some(model.clone()));
                     return Ok(response);

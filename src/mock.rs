@@ -4,6 +4,7 @@ use worker::{Env, Result};
 use crate::chat_alias::{sample_for_schema, AliasConfig, Reply, ReplyError, Turn};
 use crate::error::AppError;
 use crate::models::{ImageUsage, InputTokenDetails};
+use crate::watch::Watcher;
 use crate::providers::{
     CostEstimate, ImageBytes, ImageProvider, ProviderFeatures, ProviderResponse, UnifiedEditRequest,
     UnifiedImageRequest,
@@ -54,9 +55,12 @@ pub struct MockImageProvider;
 
 #[async_trait(?Send)]
 impl ImageProvider for MockImageProvider {
-    async fn generate_image(&self, request: &UnifiedImageRequest) -> Result<ProviderResponse> {
+    async fn generate_image(&self, request: &UnifiedImageRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
         if request.prompt.contains(NO_IMAGE_MARKER) {
             return Err(AppError::InternalError("No images returned by Gemini after 3 attempts (mock)".to_string()).into());
+        }
+        if let Some(watcher) = watcher {
+            watcher.sketch(ONE_PIXEL_PNG, 0);
         }
         let count = request.n.unwrap_or(1) as usize;
         let data = BASE64.decode(ONE_PIXEL_PNG).unwrap_or_default();
@@ -73,7 +77,7 @@ impl ImageProvider for MockImageProvider {
         })
     }
 
-    async fn edit_image(&self, _request: &UnifiedEditRequest) -> Result<ProviderResponse> {
+    async fn edit_image(&self, _request: &UnifiedEditRequest, _watcher: Option<&Watcher>) -> Result<ProviderResponse> {
         Err(AppError::BadRequest("The mock provider does not edit images".to_string()).into())
     }
 

@@ -8,6 +8,8 @@ use super::route::Routing;
 use crate::handlers::chat::Provider;
 use super::{ImageProvider, UnifiedImageRequest, UnifiedEditRequest, ProviderResponse, ImageBytes, CostEstimate, ProviderFeatures};
 use crate::models::ImageUsage;
+use crate::watch::{self, Watcher};
+use super::needs::{self, Needs};
 
 const MAX_IMAGE_ATTEMPTS: usize = 3;
 
@@ -122,6 +124,15 @@ struct GenerationConfig {
     response_modalities: Vec<String>,
     #[serde(rename = "imageConfig", skip_serializing_if = "Option::is_none")]
     image_config: Option<ImageConfig>,
+    #[serde(rename = "thinkingConfig", skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<ThinkingConfig>,
+}
+
+/// Asks for what the model tries out before the picture it settles on, which Google does not charge for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ThinkingConfig {
+    #[serde(rename = "includeThoughts")]
+    include_thoughts: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,12 +152,17 @@ fn aspect_ratio_for(size: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// The shape sent: one the request names, or else that of the size it names.
+fn sent_ratio(aspect_ratio: Option<&str>, size: Option<&str>) -> Option<&'static str> {
+    needs::shape(aspect_ratio).map(|(name, _, _)| name).or_else(|| aspect_ratio_for(size))
+}
+
 /// The prompt followed by every input photo, at most `MAX_EDIT_INPUTS`, in the order the client sent them.
 fn edit_parts(prompt: &str, images: &[String]) -> std::result::Result<Vec<GeminiPart>, AppError> {
     let mut parts = vec![GeminiPart::Text { text: prompt.to_string() }];
     for input in images.iter().take(MAX_EDIT_INPUTS) {
         let (mime_type, data) = split_image_input(input)?;
-        parts.push(GeminiPart::Image { inline_data: InlineData { mime_type, data } });
+        parts.push(GeminiPart::Image { inline_data: InlineData { mime_type, data }, thought: false });
     }
     Ok(parts)
 }
@@ -159,11 +175,15 @@ struct GeminiContent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum GeminiPart {
-    Text { text: String },
     Image {
         #[serde(rename = "inlineData")]
-        inline_data: InlineData
+        inline_data: InlineData,
+        /// It is what the model tried out on the way, not what it settled on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        thought: bool,
     },
+    Text { text: String },
+    Other {},
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,15 +248,16 @@ impl GeminiProvider {
         Some(GenerationConfig {
             response_modalities: vec!["TEXT".to_string(), "IMAGE".to_string()],
             image_config: aspect_ratio.map(|ratio| ImageConfig { aspect_ratio: ratio.to_string() }),
+            thinking_config: None,
         })
     }
 
-    /// Posts one generateContent request for `model` along the configured route.
-    async fn send(&self, model: &str, request_body: &GeminiRequest) -> Result<worker::Response> {
+    /// Posts one request for `model` along the configured route. `verb` is what is asked of the model.
+    async fn send(&self, model: &str, verb: &str, request_body: &GeminiRequest) -> Result<worker::Response> {
         let headers = Headers::new();
         headers.set("x-goog-api-key", &self.api_key)?;
         headers.set("Content-Type", "application/json")?;
-        let route = self.routing.route(&Provider::Gemini, &format!("{}:generateContent", model));
+        let route = self.routing.route(&Provider::Gemini, &format!("{}:{}", model, verb));
         route.apply(&headers)?;
 
         let mut init = worker::RequestInit::new();
@@ -249,24 +270,87 @@ impl GeminiProvider {
     }
 
     async fn call_gemini_api(&self, model: &str, request_body: &GeminiRequest) -> std::result::Result<GeminiResponse, ImageFailure> {
-        let mut response = self.send(model, request_body).await
+        let mut response = self.send(model, "generateContent", request_body).await
             .map_err(|e| ImageFailure::Unavailable { status: None, detail: format!("{:?}", e) })?;
 
-        let status = response.status_code();
-        if status >= 400 {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(ImageFailure::Unavailable {
-                status: Some(status),
-                detail: crate::redact::provider_error_summary(status, &error_text),
-            });
+        if let Some(failure) = failure_of(&mut response).await {
+            return Err(failure);
         }
-
         response.json().await
             .map_err(|e| ImageFailure::Unavailable { status: None, detail: format!("Failed to parse Gemini response: {}", e) })
     }
 
+    /// The same call as a stream, showing `watcher` what the model tries out on the way.
+    async fn call_watched(&self, model: &str, request_body: &GeminiRequest, watcher: &Watcher) -> std::result::Result<GeminiResponse, ImageFailure> {
+        let lost = |detail: String| ImageFailure::Unavailable { status: None, detail };
+        let mut request_body = request_body.clone();
+        if let Some(config) = request_body.generation_config.as_mut() {
+            config.thinking_config = Some(ThinkingConfig { include_thoughts: true });
+        }
+        let mut response = self.send(model, "streamGenerateContent?alt=sse", &request_body).await
+            .map_err(|e| lost(format!("{:?}", e)))?;
+        if let Some(failure) = failure_of(&mut response).await {
+            return Err(failure);
+        }
+        let stream = response.stream().map_err(|e| lost(format!("{:?}", e)))?;
+        let mut whole = GeminiResponse { candidates: Vec::new(), prompt_feedback: None };
+        let mut sketches = 0;
+        watch::read_events(stream, |event| {
+            let Ok(mut piece) = serde_json::from_slice::<GeminiResponse>(watch::parts(&event).1) else { return false };
+            for sketch in take_thoughts(&mut piece) {
+                watcher.sketch(&sketch, sketches);
+                sketches += 1;
+            }
+            whole.candidates.append(&mut piece.candidates);
+            whole.prompt_feedback = piece.prompt_feedback.or(whole.prompt_feedback.take());
+            false
+        })
+        .await
+        .map_err(lost)?;
+        Ok(whole)
+    }
+
+    /// Asks Nano Banana 3 for what only its interactions endpoint can do: a picture without a background, or a change
+    /// that stays inside a painted region. Nothing of it is kept at Google.
+    async fn interact(&self, request: &Interaction<'_>) -> Result<(Vec<ImageBytes>, &'static str)> {
+        let model = GeminiImageModel::NanoBanana3.api_models()[0];
+        let body = request.body(model)?;
+        let headers = Headers::new();
+        headers.set("x-goog-api-key", &self.api_key)?;
+        headers.set("Content-Type", "application/json")?;
+        headers.set("Api-Revision", INTERACTIONS_REVISION)?;
+        let mut init = worker::RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body.to_string())));
+        let mut failure = ImageFailure::Declined("no response".to_string());
+        for attempt in 1..=MAX_IMAGE_ATTEMPTS {
+            let sent = Fetch::Request(WorkerRequest::new_with_init(super::route::GEMINI_INTERACTIONS_URL, &init)?).send().await;
+            failure = match sent {
+                Err(e) => ImageFailure::Unavailable { status: None, detail: format!("{:?}", e) },
+                Ok(mut response) => match failure_of(&mut response).await {
+                    Some(failure) => failure,
+                    None => {
+                        let answer: InteractionAnswer = response.json().await
+                            .map_err(|e| AppError::InternalError(format!("{} (unreadable answer: {})", GEMINI_UNAVAILABLE, e)))?;
+                        let images = answer.images();
+                        if !images.is_empty() {
+                            return Ok((images, model));
+                        }
+                        ImageFailure::Declined("interaction without an image".to_string())
+                    }
+                },
+            };
+            worker::console_log!("Gemini interaction gave no image (attempt {}/{}): {:?}", attempt, MAX_IMAGE_ATTEMPTS, failure);
+            if !failure.is_retriable() {
+                break;
+            }
+        }
+        Err(failure.into_error())
+    }
+
     /// The images and the model that made them.
-    async fn generate_images(&self, parts: Vec<GeminiPart>, aspect_ratio: Option<&str>) -> Result<(Vec<ImageBytes>, &'static str)> {
+    async fn generate_images(&self, parts: Vec<GeminiPart>, aspect_ratio: Option<&str>, watcher: Option<&Watcher>) -> Result<(Vec<ImageBytes>, &'static str)> {
         let request_body = GeminiRequest {
             contents: vec![GeminiContent { parts }],
             generation_config: Self::image_generation_config(aspect_ratio),
@@ -274,7 +358,7 @@ impl GeminiProvider {
 
         let mut failure = ImageFailure::Declined("no response".to_string());
         for model in self.model.api_models() {
-            match self.images_from(model, &request_body).await {
+            match self.images_from(model, &request_body, watcher).await {
                 Ok(images) => return Ok((images, model)),
                 Err(refused) if refused.model_refused() => {
                     worker::console_log!("Gemini {} refused the request, trying the next model: {:?}", model, refused);
@@ -287,10 +371,17 @@ impl GeminiProvider {
     }
 
     /// Asks one model up to `MAX_IMAGE_ATTEMPTS` times, stopping early on a failure a retry cannot fix.
-    async fn images_from(&self, model: &str, request_body: &GeminiRequest) -> std::result::Result<Vec<ImageBytes>, ImageFailure> {
+    async fn images_from(&self, model: &str, request_body: &GeminiRequest, watcher: Option<&Watcher>) -> std::result::Result<Vec<ImageBytes>, ImageFailure> {
         let mut failure = ImageFailure::Declined("no response".to_string());
         for attempt in 1..=MAX_IMAGE_ATTEMPTS {
-            failure = match self.call_gemini_api(model, request_body).await {
+            let answer = match watcher.filter(|_| attempt == 1) {
+                Some(watcher) => match self.call_watched(model, request_body, watcher).await {
+                    Err(refused) if refused.model_refused() => self.call_gemini_api(model, request_body).await,
+                    answer => answer,
+                },
+                None => self.call_gemini_api(model, request_body).await,
+            };
+            failure = match answer {
                 Ok(response) => {
                     let images = Self::collect_images(&response);
                     if !images.is_empty() {
@@ -316,7 +407,7 @@ impl GeminiProvider {
         for candidate in &response.candidates {
             let Some(content) = &candidate.content else { continue };
             for part in &content.parts {
-                if let GeminiPart::Image { inline_data } = part {
+                if let GeminiPart::Image { inline_data, thought: false } = part {
                     if let Ok(data) = BASE64.decode(&inline_data.data) {
                         let format = match inline_data.mime_type.as_str() {
                             "image/jpeg" => "jpeg",
@@ -344,17 +435,124 @@ impl GeminiProvider {
     }
 }
 
+/// Why Google answered with an error, or None when it did not.
+async fn failure_of(response: &mut worker::Response) -> Option<ImageFailure> {
+    let status = response.status_code();
+    if status < 400 {
+        return None;
+    }
+    let error_text = response.text().await.unwrap_or_default();
+    Some(ImageFailure::Unavailable { status: Some(status), detail: crate::redact::provider_error_summary(status, &error_text) })
+}
+
+/// Takes the pictures the model only tried out from an answer, leaving what it settled on.
+fn take_thoughts(answer: &mut GeminiResponse) -> Vec<String> {
+    let mut sketches = Vec::new();
+    for content in answer.candidates.iter_mut().filter_map(|candidate| candidate.content.as_mut()) {
+        for part in std::mem::take(&mut content.parts) {
+            match part {
+                GeminiPart::Image { inline_data, thought: true } => sketches.push(inline_data.data),
+                other => content.parts.push(other),
+            }
+        }
+    }
+    sketches
+}
+
+const INTERACTIONS_REVISION: &str = "2026-05-20";
+
+/// What is asked of the interactions endpoint.
+struct Interaction<'a> {
+    prompt: &'a str,
+    images: &'a [String],
+    region: Option<&'a str>,
+    is_cutout: bool,
+    aspect_ratio: Option<&'static str>,
+}
+
+impl Interaction<'_> {
+    fn body(&self, model: &str) -> std::result::Result<serde_json::Value, AppError> {
+        let mut input = Vec::new();
+        for (index, image) in self.images.iter().take(MAX_EDIT_INPUTS).enumerate() {
+            let (mime_type, data) = split_image_input(image)?;
+            let mut part = serde_json::json!({ "type": "image", "mime_type": mime_type, "data": data });
+            if index == 0 && self.region.is_some() {
+                part["annotations"] = serde_json::json!([{ "type": "image_metadata", "reference_type": "base_image" }]);
+            }
+            input.push(part);
+        }
+        if let Some(region) = self.region {
+            let (_, data) = split_image_input(region)?;
+            input.push(serde_json::json!({
+                "type": "image", "mime_type": "image/png", "data": data,
+                "annotations": [{ "type": "image_metadata", "reference_type": "mask" }],
+            }));
+        }
+        input.push(serde_json::json!({ "type": "text", "text": self.prompt }));
+        let mut format = serde_json::json!({ "type": "image" });
+        if self.is_cutout {
+            format["background"] = "transparent".into();
+            format["mime_type"] = "image/png".into();
+        }
+        if let Some(ratio) = self.aspect_ratio.filter(|_| self.region.is_none()) {
+            format["aspect_ratio"] = ratio.into();
+        }
+        Ok(serde_json::json!({ "model": model, "store": false, "input": input, "response_format": format }))
+    }
+}
+
+#[derive(Deserialize)]
+struct InteractionAnswer {
+    #[serde(default)]
+    steps: Vec<InteractionStep>,
+}
+
+#[derive(Deserialize)]
+struct InteractionStep {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    content: Vec<InteractionContent>,
+}
+
+#[derive(Deserialize)]
+struct InteractionContent {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    data: Option<String>,
+}
+
+impl InteractionAnswer {
+    fn images(&self) -> Vec<ImageBytes> {
+        self.steps
+            .iter()
+            .filter(|step| step.kind == "model_output")
+            .flat_map(|step| &step.content)
+            .filter(|content| content.kind == "image")
+            .filter_map(|content| BASE64.decode(content.data.as_deref()?).ok())
+            .map(|data| ImageBytes { format: super::workers_ai::format_of(&data).to_string(), data })
+            .collect()
+    }
+}
+
 #[async_trait(?Send)]
 impl ImageProvider for GeminiProvider {
-    async fn generate_image(&self, request: &UnifiedImageRequest) -> Result<ProviderResponse> {
+    async fn generate_image(&self, request: &UnifiedImageRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
         let n = request.n.unwrap_or(1);
         let mut all_images = Vec::new();
         let mut all_prompts = Vec::new();
         let mut served_by = None;
 
+        let aspect_ratio = sent_ratio(request.aspect_ratio.as_deref(), request.size.as_deref());
+        let needs = Needs::new(request.background.as_deref(), None);
         for _ in 0..n {
-            let parts = vec![GeminiPart::Text { text: request.prompt.clone() }];
-            let (images, model) = self.generate_images(parts, aspect_ratio_for(request.size.as_deref())).await?;
+            let (images, model) = if needs.cutout && self.model == GeminiImageModel::NanoBanana3 {
+                self.interact(&Interaction { prompt: &request.prompt, images: &[], region: None, is_cutout: true, aspect_ratio }).await?
+            } else {
+                let parts = vec![GeminiPart::Text { text: request.prompt.clone() }];
+                self.generate_images(parts, aspect_ratio, watcher.filter(|_| n == 1)).await?
+            };
             served_by = Some(model.to_string());
             for image in images {
                 all_images.push(image);
@@ -380,7 +578,7 @@ impl ImageProvider for GeminiProvider {
         })
     }
 
-    async fn edit_image(&self, request: &UnifiedEditRequest) -> Result<ProviderResponse> {
+    async fn edit_image(&self, request: &UnifiedEditRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
         if request.image.is_empty() {
             return Err(AppError::BadRequest("No input image provided".to_string()).into());
         }
@@ -391,10 +589,16 @@ impl ImageProvider for GeminiProvider {
         let mut served_by = None;
 
         let parts = edit_parts(&request.prompt, &request.image)?;
-        let aspect_ratio = aspect_ratio_for(request.size.as_deref());
+        let aspect_ratio = sent_ratio(request.aspect_ratio.as_deref(), request.size.as_deref());
+        let region = request.region.as_deref().filter(|region| !region.is_empty());
+        let is_cutout = Needs::new(request.background.as_deref(), None).cutout;
 
         for _ in 0..n {
-            let (images, model) = self.generate_images(parts.clone(), aspect_ratio).await?;
+            let (images, model) = if (is_cutout || region.is_some()) && self.model == GeminiImageModel::NanoBanana3 {
+                self.interact(&Interaction { prompt: &request.prompt, images: &request.image, region, is_cutout, aspect_ratio }).await?
+            } else {
+                self.generate_images(parts.clone(), aspect_ratio, watcher.filter(|_| n == 1)).await?
+            };
             served_by = Some(model.to_string());
             for image in images {
                 all_images.push(image);
@@ -552,6 +756,57 @@ mod tests {
     }
 
     #[test]
+    fn a_named_shape_wins_over_a_size_and_an_unknown_one_is_nothing() {
+        assert_eq!(sent_ratio(Some("9:16"), Some("1024x1024")), Some("9:16"));
+        assert_eq!(sent_ratio(Some("cinema"), Some("1024x1024")), Some("1:1"));
+        assert_eq!(sent_ratio(None, None), None);
+    }
+
+    #[test]
+    fn what_was_only_tried_out_is_a_sketch_and_never_the_picture() {
+        let mut answer: GeminiResponse = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[
+                {"text":"Thinking about light","thought":true},
+                {"inlineData":{"mimeType":"image/png","data":"AAAA"},"thought":true},
+                {"thoughtSignature":"x"},
+                {"inlineData":{"mimeType":"image/jpeg","data":"BBBB"}}]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(GeminiProvider::collect_images(&answer).len(), 1);
+        assert_eq!(take_thoughts(&mut answer), ["AAAA"]);
+        assert_eq!(GeminiProvider::collect_images(&answer).len(), 1);
+        assert!(take_thoughts(&mut answer).is_empty());
+    }
+
+    #[test]
+    fn a_painted_region_is_sent_as_a_mask_of_the_first_photo_and_nothing_is_kept() {
+        let images = vec!["data:image/jpeg;base64,PHOTO".to_string(), "data:image/png;base64,HAT".to_string()];
+        let ask = Interaction { prompt: "a hat", images: &images, region: Some("data:image/png;base64,MASK"), is_cutout: false, aspect_ratio: Some("1:1") };
+        let body = ask.body("gemini-nano-banana-3").unwrap();
+        assert_eq!(body["store"], false);
+        assert_eq!(body["input"][0]["annotations"][0]["reference_type"], "base_image");
+        assert!(body["input"][1].get("annotations").is_none());
+        assert_eq!(body["input"][2]["annotations"][0]["reference_type"], "mask");
+        assert_eq!(body["input"][2]["data"], "MASK");
+        assert_eq!(body["input"][3]["text"], "a hat");
+        assert!(body["response_format"].get("aspect_ratio").is_none());
+        let cutout = Interaction { prompt: "a fox", images: &[], region: None, is_cutout: true, aspect_ratio: Some("1:1") };
+        let body = cutout.body("gemini-nano-banana-3").unwrap();
+        assert_eq!(body["response_format"], serde_json::json!({"type":"image","background":"transparent","mime_type":"image/png","aspect_ratio":"1:1"}));
+    }
+
+    #[test]
+    fn an_interaction_gives_only_what_the_model_settled_on() {
+        let answer: InteractionAnswer = serde_json::from_str(
+            r#"{"steps":[{"type":"thought","summary":[{"type":"image","data":"AAAA"}]},
+                {"type":"model_output","content":[{"type":"text","text":"Here"},{"type":"image","data":"iVBORw0KGgo="}]}]}"#,
+        )
+        .unwrap();
+        let images = answer.images();
+        assert_eq!((images.len(), images[0].format.as_str()), (1, "png"));
+    }
+
+    #[test]
     fn the_image_config_is_sent_only_with_an_aspect_ratio() {
         let plain = serde_json::to_value(GeminiProvider::image_generation_config(None)).unwrap();
         assert!(plain.get("imageConfig").is_none());
@@ -566,7 +821,7 @@ mod tests {
         let parts = edit_parts("crew", &photos[..2]).unwrap();
         assert_eq!(parts.len(), 3);
         assert!(matches!(&parts[0], GeminiPart::Text { text } if text == "crew"));
-        assert!(matches!(&parts[2], GeminiPart::Image { inline_data } if inline_data.data == "P1" && inline_data.mime_type == "image/png"));
+        assert!(matches!(&parts[2], GeminiPart::Image { inline_data, .. } if inline_data.data == "P1" && inline_data.mime_type == "image/png"));
         assert_eq!(edit_parts("crew", &photos).unwrap().len(), 1 + MAX_EDIT_INPUTS);
     }
 

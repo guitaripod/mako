@@ -7,6 +7,9 @@ use crate::tenant::TenantPolicy;
 pub const GATEWAY_BASE_VAR: &str = "AI_GATEWAY_BASE";
 pub const GATEWAY_TOKEN_SECRET: &str = "CF_AIG_TOKEN";
 
+/// Google's interactions endpoint, which sits beside its models rather than under one. Always asked directly.
+pub const GEMINI_INTERACTIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
+
 /// Tails that never go through the gateway: image generation and edits wait for a canary request, and the realtime
 /// mint sits next to a call the phone makes straight to OpenAI.
 const DIRECT_ONLY_PREFIXES: [&str; 2] = ["images/", "realtime/"];

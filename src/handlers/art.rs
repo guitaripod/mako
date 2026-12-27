@@ -120,6 +120,7 @@ async fn run(
         output_format: None,
         partial_images: None,
         user: None,
+        aspect_ratio: None,
     };
 
     let unit = match policy.art_credits {
@@ -212,7 +213,7 @@ async fn generate(
 ) -> Result<(String, String, ProviderResponse)> {
     if !crate::mock::enabled(env) {
         match WorkersAiProvider::new(env, KLEIN_4B) {
-            Ok(klein) => match klein.generate_image(request).await {
+            Ok(klein) => match klein.generate_image(request, None).await {
                 Ok(response) if !response.images.is_empty() => {
                     return Ok((klein.get_name().to_string(), KLEIN_4B.to_string(), response));
                 }
@@ -222,7 +223,7 @@ async fn generate(
             Err(error) => worker::console_log!("art: no Workers AI binding ({:?}), asking Gemini", error),
         }
     }
-    let response = fallback.generate_image(request).await?;
+    let response = fallback.generate_image(request, None).await?;
     let model = response.served_by.clone().unwrap_or_else(|| ART_MODEL.to_string());
     Ok((fallback.get_name().to_string(), model, response))
 }

@@ -36,6 +36,8 @@ mod midgar_token;
 mod returning;
 mod device_bits;
 mod region;
+mod watch;
+mod image_models;
 pub mod wallet;
 
 use handlers::{images, gallery, r2, usage, oauth, oauth_apple, oauth_apple_callback, oauth_native, device_auth, identity};
@@ -84,12 +86,15 @@ async fn warm_app_aliases_for(req: &Request, env: &Env) {
 }
 
 #[event(fetch)]
-async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     console_error_panic_hook::set_once();
     if let Some(refusal) = region::refusal(&req) {
         return refusal;
     }
     warm_app_aliases_for(&req, &env).await;
+    if let Some(work) = watch::requested(&req) {
+        return watch::serve(req, env, &ctx, work).await;
+    }
 
     let router = Router::new();
     
@@ -141,6 +146,7 @@ Privacy Policy: /privacy-policy"#)
         })
         .post_async("/v1/images/generations", images::handle_generation)
         .post_async("/v1/images/edits", images::handle_edit)
+        .get_async("/v1/images/models", image_models::list)
         .get_async("/v1/images", gallery::list_images)
         .put_async("/v1/images/visibility", gallery::set_all_visibility)
         .get_async("/v1/images/user/:user_id", gallery::list_user_images)

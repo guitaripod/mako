@@ -21,6 +21,7 @@ hmac = "0.12"
 hex = "0.4"
 getrandom = { version = "0.2", features = ["js"] }
 futures = "0.3"
+memchr = "2"
 console_error_panic_hook = "0.1"
 async-trait = "0.1"
 url = "2.5"

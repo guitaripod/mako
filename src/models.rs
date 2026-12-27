@@ -71,6 +71,9 @@ pub struct ImageGenerationRequest {
     /// gallery feed. Absent/None preserves the historical default of public.
     #[serde(default)]
     pub is_public: Option<bool>,
+    /// The shape to make, `providers::needs::SHAPES`; absent leaves it to `size` and the model.
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +106,11 @@ pub struct ImageEditRequest {
     /// public gallery feed. Absent/None preserves the historical default of public.
     #[serde(default)]
     pub is_public: Option<bool>,
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
+    /// `mask` again for models that read black and white instead of transparency: white may change.
+    #[serde(default)]
+    pub mask_region: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

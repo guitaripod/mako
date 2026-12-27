@@ -8,8 +8,10 @@ use crate::deployment::{DeploymentConfig, DeploymentMode};
 use crate::credits::estimate_image_cost;
 use super::route::Routing;
 use crate::handlers::chat::Provider;
+use super::needs;
 use super::{ImageProvider, UnifiedImageRequest, UnifiedEditRequest, ProviderResponse, ImageBytes, CostEstimate, ProviderFeatures};
-use crate::models::ImageResponse;
+use crate::models::{ImageData, ImageResponse, ImageUsage};
+use crate::watch::{self, Watcher};
 
 const OPENAI_GENERATIONS_TAIL: &str = "images/generations";
 const OPENAI_EDITS_TAIL: &str = "images/edits";
@@ -65,6 +67,60 @@ fn size_for(requested: Option<&str>) -> &str {
     }
 }
 
+/// The most pixels a shaped picture has: those of the tall and wide sizes the tiers are priced on.
+const MOST_PIXELS: u32 = 1536 * 1024;
+
+/// The size of a shape: the exact one on the models that take any, and the nearest of the three others know.
+fn size_of_shape(model: &str, across: u32, down: u32) -> String {
+    if across == down {
+        return "1024x1024".to_string();
+    }
+    if model.starts_with("gpt-image-2.5") || model.starts_with("gpt-image-2.6") {
+        let (wide, high) = needs::sides(across, down, MOST_PIXELS, 1536);
+        return format!("{}x{}", wide, high);
+    }
+    match across as f64 / down as f64 {
+        ratio if ratio < 0.82 => "1024x1536",
+        ratio if ratio > 1.22 => "1536x1024",
+        _ => "1024x1024",
+    }
+    .to_string()
+}
+
+/// What `size` is sent as: a shape the request names, or else the size it names.
+fn sent_size(model: &str, aspect_ratio: Option<&str>, size: Option<&str>) -> String {
+    match needs::shape(aspect_ratio) {
+        Some((_, across, down)) => size_of_shape(model, across, down),
+        None => size_for(size).to_string(),
+    }
+}
+
+/// The file format asked for. A JPEG has no transparency, so a picture without a background is never one.
+fn format_for(requested: Option<&str>, background: &str) -> String {
+    match requested {
+        Some("jpeg") if background == "transparent" => "png".to_string(),
+        Some(format) => format.to_string(),
+        None => "png".to_string(),
+    }
+}
+
+/// How many sketches a watched picture sends. Each costs a hundred output tokens, a third of a cent.
+const SKETCHES: u8 = 2;
+
+/// Whether the call is streamed: somebody watches, and one picture is made. OpenAI does not say how it tells the
+/// sketches of several apart.
+fn streams(watcher: Option<&Watcher>, n: u8) -> bool {
+    watcher.is_some() && n == 1
+}
+
+/// The picture at the end of OpenAI's stream.
+#[derive(serde::Deserialize)]
+struct Completed {
+    b64_json: String,
+    #[serde(default)]
+    usage: Option<ImageUsage>,
+}
+
 /// OpenAI's backgrounds; the old default `vivid` is not one of them and was rejected.
 fn background_for(requested: Option<&str>) -> &str {
     match requested {
@@ -92,99 +148,115 @@ impl OpenAIProvider {
         Ok(Self { api_key, model: api_model(model), quality })
     }
 
-    async fn call_openai_api(&self, url: &str, body: serde_json::Value, api_key: &str) -> Result<ImageResponse> {
+    async fn send(&self, tail: &str, content_type: &str, body: worker::wasm_bindgen::JsValue) -> Result<worker::Response> {
         let headers = Headers::new();
-        headers.set("Authorization", &format!("Bearer {}", api_key))?;
-        headers.set("Content-Type", "application/json")?;
-
+        headers.set("Authorization", &format!("Bearer {}", self.api_key))?;
+        headers.set("Content-Type", content_type)?;
         let mut init = worker::RequestInit::new();
-        init.with_method(Method::Post)
-            .with_headers(headers)
-            .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body.to_string())));
-
-        let request = WorkerRequest::new_with_init(url, &init)?;
-        let mut response = Fetch::Request(request).send().await?;
-
-        if response.status_code() >= 400 {
-            let status = response.status_code();
-            let error_text = response.text().await.unwrap_or_default();
-            
-            if error_text.contains("content_policy_violation") {
-                return Err(AppError::BadRequest(
-                    "Your request was rejected by OpenAI's content policy. Please try a different prompt.".to_string()
-                ).into());
-            }
-            
-            return Err(AppError::InternalError(format!(
-                "OpenAI API error: {}",
-                crate::redact::provider_error_summary(status, &error_text)
-            )).into());
-        }
-
-        let openai_response: ImageResponse = response.json().await
-            .map_err(|e| AppError::InternalError(format!("Failed to parse OpenAI response: {}", e)))?;
-
-        Ok(openai_response)
+        init.with_method(Method::Post).with_headers(headers).with_body(Some(body));
+        Fetch::Request(WorkerRequest::new_with_init(&openai_route(tail), &init)?).send().await
     }
+
+    /// Reads OpenAI's answer, streamed or whole, into pictures of `format`.
+    async fn answer(&self, mut response: worker::Response, watcher: Option<&Watcher>, format: &str) -> Result<ProviderResponse> {
+        let status = response.status_code();
+        if status >= 400 {
+            let error_text = response.text().await.unwrap_or_default();
+            return Err(refusal(status, &error_text).into());
+        }
+        let answer = match watcher {
+            Some(watcher) => watched_answer(response, watcher).await?,
+            None => response.json().await
+                .map_err(|e| AppError::InternalError(format!("Failed to parse OpenAI response: {}", e)))?,
+        };
+
+        let mut images = Vec::new();
+        let mut revised_prompts = Vec::new();
+        for image_data in &answer.data {
+            let data = if let Some(b64_json) = &image_data.b64_json {
+                BASE64.decode(b64_json).map_err(|e| AppError::InternalError(format!("Failed to decode image: {}", e)))?
+            } else if let Some(url) = &image_data.url {
+                Fetch::Url(worker::Url::parse(url)?).send().await?.bytes().await?
+            } else {
+                continue;
+            };
+            images.push(ImageBytes { data, format: format.to_string() });
+            revised_prompts.push(image_data.revised_prompt.clone());
+        }
+        Ok(ProviderResponse { images, usage: answer.usage, revised_prompts, served_by: Some(self.model.to_string()) })
+    }
+}
+
+/// Why OpenAI made nothing: a request its policy refuses is the request's fault, everything else is not.
+fn refusal(status: u16, error_text: &str) -> AppError {
+    if error_text.contains("content_policy_violation") || error_text.contains("moderation_blocked") {
+        return AppError::BadRequest(
+            "Your request was rejected by OpenAI's content policy. Please try a different prompt or image.".to_string(),
+        );
+    }
+    AppError::InternalError(format!("OpenAI API error: {}", crate::redact::provider_error_summary(status, error_text)))
+}
+
+/// Follows a streamed answer to its end, passing every sketch on untouched.
+async fn watched_answer(mut response: worker::Response, watcher: &Watcher) -> Result<ImageResponse> {
+    let mut last: Option<std::result::Result<Completed, AppError>> = None;
+    watch::read_events(response.stream()?, |event| {
+        let (name, data) = watch::parts(&event);
+        if name.ends_with(".partial_image") {
+            watcher.forward(event);
+            return false;
+        }
+        if name.ends_with(".completed") {
+            last = Some(serde_json::from_slice(data)
+                .map_err(|e| AppError::InternalError(format!("Failed to parse OpenAI response: {}", e))));
+        } else if name == "error" {
+            last = Some(Err(refusal(500, &String::from_utf8_lossy(data))));
+        }
+        last.is_some()
+    })
+    .await
+    .map_err(|e| AppError::InternalError(format!("OpenAI stream failed: {}", e)))?;
+    let completed = last.unwrap_or_else(|| Err(AppError::InternalError("OpenAI's stream ended without a picture".to_string())))?;
+    Ok(ImageResponse {
+        created: 0,
+        data: vec![ImageData { b64_json: Some(completed.b64_json), url: None, revised_prompt: None }],
+        background: None,
+        output_format: None,
+        size: None,
+        quality: None,
+        usage: completed.usage,
+    })
 }
 
 #[async_trait(?Send)]
 impl ImageProvider for OpenAIProvider {
-    async fn generate_image(&self, request: &UnifiedImageRequest) -> Result<ProviderResponse> {
-        let api_key = self.api_key.clone();
-
+    async fn generate_image(&self, request: &UnifiedImageRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
+        let n = request.n.unwrap_or(1);
+        let watcher = watcher.filter(|_| streams(watcher, n));
+        let background = background_for(request.background.as_deref());
+        let format = format_for(request.output_format.as_deref(), background);
         let request_body = json!({
             "model": self.model,
             "prompt": request.prompt,
-            "n": request.n.unwrap_or(1),
-            "size": size_for(request.size.as_deref()),
+            "n": n,
+            "size": sent_size(self.model, request.aspect_ratio.as_deref(), request.size.as_deref()),
             "quality": quality_for(self.model, self.quality.as_deref(), request.quality.as_deref()),
-            "background": background_for(request.background.as_deref()),
-            "output_format": request.output_format.clone().unwrap_or_else(|| "png".to_string()),
-            "output_compression": request.output_compression,
+            "background": background,
+            "output_format": format,
+            "output_compression": request.output_compression.filter(|_| format != "png"),
             "moderation": request.moderation,
-            "partial_images": request.partial_images.unwrap_or(0),
-            "stream": false,
+            "partial_images": if watcher.is_some() { SKETCHES } else { request.partial_images.unwrap_or(0) },
+            "stream": watcher.is_some(),
             "user": request.user,
         });
-
-        let response = self.call_openai_api(&openai_route(OPENAI_GENERATIONS_TAIL), request_body, &api_key).await?;
-
-        let mut images = Vec::new();
-        let mut revised_prompts = Vec::new();
-
-        for image_data in &response.data {
-            if let Some(b64_json) = &image_data.b64_json {
-                let image_bytes = BASE64.decode(b64_json)
-                    .map_err(|e| AppError::InternalError(format!("Failed to decode image: {}", e)))?;
-                
-                images.push(ImageBytes {
-                    data: image_bytes,
-                    format: request.output_format.clone().unwrap_or_else(|| "png".to_string()),
-                });
-            } else if let Some(url) = &image_data.url {
-                let mut image_response = Fetch::Url(worker::Url::parse(url)?).send().await?;
-                let image_bytes = image_response.bytes().await?;
-                
-                images.push(ImageBytes {
-                    data: image_bytes,
-                    format: request.output_format.clone().unwrap_or_else(|| "png".to_string()),
-                });
-            }
-            
-            revised_prompts.push(image_data.revised_prompt.clone());
-        }
-
-        Ok(ProviderResponse {
-            images,
-            usage: response.usage,
-            revised_prompts,
-            served_by: Some(self.model.to_string()),
-        })
+        let body = worker::wasm_bindgen::JsValue::from_str(&request_body.to_string());
+        let response = self.send(OPENAI_GENERATIONS_TAIL, "application/json", body).await?;
+        self.answer(response, watcher, &format).await
     }
 
-    async fn edit_image(&self, request: &UnifiedEditRequest) -> Result<ProviderResponse> {
-        let api_key = self.api_key.clone();
+    async fn edit_image(&self, request: &UnifiedEditRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
+        let n = request.n.unwrap_or(1);
+        let watcher = watcher.filter(|_| streams(watcher, n));
 
         let boundary = format!("----WebKitFormBoundary{}", uuid::Uuid::new_v4().to_string().replace("-", ""));
         let mut body_parts = Vec::new();
@@ -220,16 +292,22 @@ impl ImageProvider for OpenAIProvider {
             body_parts.push(b"\r\n".to_vec());
         }
         
-        let n_str = request.n.unwrap_or(1).to_string();
+        let n_str = n.to_string();
+        let background = background_for(request.background.as_deref());
+        let format = format_for(request.output_format.as_deref(), background);
+        let size = sent_size(self.model, request.aspect_ratio.as_deref(), request.size.as_deref());
+        let sketches = if watcher.is_some() { SKETCHES } else { request.partial_images.unwrap_or(0) }.to_string();
         let quality = quality_for(self.model, self.quality.as_deref(), request.quality.as_deref());
         let text_fields = vec![
             ("prompt", request.prompt.as_str()),
             ("model", self.model),
             ("n", n_str.as_str()),
-            ("size", size_for(request.size.as_deref())),
+            ("size", size.as_str()),
             ("quality", quality.as_str()),
-            ("background", background_for(request.background.as_deref())),
-            ("output_format", request.output_format.as_deref().unwrap_or("png")),
+            ("background", background),
+            ("output_format", format.as_str()),
+            ("partial_images", sketches.as_str()),
+            ("stream", if watcher.is_some() { "true" } else { "false" }),
         ];
         
         for (name, value) in text_fields {
@@ -239,17 +317,12 @@ impl ImageProvider for OpenAIProvider {
             ).into_bytes());
         }
         
-        if let Some(compression) = request.output_compression {
+        if let Some(compression) = request.output_compression.filter(|_| format != "png") {
             body_parts.push(format!(
                 "--{}\r\nContent-Disposition: form-data; name=\"output_compression\"\r\n\r\n{}\r\n",
                 boundary, compression
             ).into_bytes());
         }
-        
-        body_parts.push(format!(
-            "--{}\r\nContent-Disposition: form-data; name=\"partial_images\"\r\n\r\n{}\r\n",
-            boundary, request.partial_images.unwrap_or(0)
-        ).into_bytes());
         
         if let Some(user) = &request.user {
             body_parts.push(format!(
@@ -262,68 +335,9 @@ impl ImageProvider for OpenAIProvider {
         
         let body: Vec<u8> = body_parts.into_iter().flatten().collect();
         
-        let headers = Headers::new();
-        headers.set("Authorization", &format!("Bearer {}", api_key))?;
-        headers.set("Content-Type", &format!("multipart/form-data; boundary={}", boundary))?;
-
-        let mut init = worker::RequestInit::new();
-        init.with_method(Method::Post)
-            .with_headers(headers)
-            .with_body(Some(worker::wasm_bindgen::JsValue::from(body)));
-
-        let worker_request = WorkerRequest::new_with_init(&openai_route(OPENAI_EDITS_TAIL), &init)?;
-        let mut response = Fetch::Request(worker_request).send().await?;
-
-        if response.status_code() >= 400 {
-            let status = response.status_code();
-            let error_text = response.text().await.unwrap_or_default();
-            
-            if error_text.contains("content_policy_violation") {
-                return Err(AppError::BadRequest(
-                    "Your request was rejected by OpenAI's content policy. Please try a different prompt or image.".to_string()
-                ).into());
-            }
-            
-            return Err(AppError::InternalError(format!(
-                "OpenAI API error: {}",
-                crate::redact::provider_error_summary(status, &error_text)
-            )).into());
-        }
-
-        let openai_response: ImageResponse = response.json().await
-            .map_err(|e| AppError::InternalError(format!("Failed to parse OpenAI response: {}", e)))?;
-
-        let mut images = Vec::new();
-        let mut revised_prompts = Vec::new();
-
-        for image_data in &openai_response.data {
-            if let Some(b64_json) = &image_data.b64_json {
-                let image_bytes = BASE64.decode(b64_json)
-                    .map_err(|e| AppError::InternalError(format!("Failed to decode image: {}", e)))?;
-                
-                images.push(ImageBytes {
-                    data: image_bytes,
-                    format: request.output_format.clone().unwrap_or_else(|| "png".to_string()),
-                });
-            } else if let Some(url) = &image_data.url {
-                let mut image_response = Fetch::Url(worker::Url::parse(url)?).send().await?;
-                let image_bytes = image_response.bytes().await?;
-                
-                images.push(ImageBytes {
-                    data: image_bytes,
-                    format: request.output_format.clone().unwrap_or_else(|| "png".to_string()),
-                });
-            }
-            
-            revised_prompts.push(image_data.revised_prompt.clone());
-        }
-
-        Ok(ProviderResponse {
-            images,
-            usage: openai_response.usage,
-            revised_prompts,
-            served_by: Some(self.model.to_string()),
-        })
+        let content_type = format!("multipart/form-data; boundary={}", boundary);
+        let response = self.send(OPENAI_EDITS_TAIL, &content_type, worker::wasm_bindgen::JsValue::from(body)).await?;
+        self.answer(response, watcher, &format).await
     }
 
     fn estimate_cost(&self, request: &UnifiedImageRequest) -> CostEstimate {
@@ -378,6 +392,32 @@ mod tests {
             assert_eq!(api_model(model), *model);
         }
         assert_eq!(api_model("gpt-image-1"), "gpt-image-2");
+    }
+
+    #[test]
+    fn a_shape_is_exact_where_the_model_takes_any_and_the_nearest_elsewhere() {
+        assert_eq!(sent_size("gpt-image-2.6-sunburst", Some("9:16"), Some("1024x1024")), "864x1536");
+        assert_eq!(sent_size("gpt-image-2.6-sunburst", Some("1:1"), None), "1024x1024");
+        assert_eq!(sent_size("gpt-image-2", Some("9:16"), None), "1024x1536");
+        assert_eq!(sent_size("gpt-image-2", Some("4:5"), None), "1024x1536");
+        assert_eq!(sent_size("gpt-image-2", Some("16:9"), None), "1536x1024");
+        assert_eq!(sent_size("gpt-image-2", Some("nonsense"), Some("1536x1024")), "1536x1024");
+        assert_eq!(sent_size("gpt-image-2", None, None), "auto");
+    }
+
+    #[test]
+    fn a_picture_without_a_background_is_never_a_jpeg() {
+        assert_eq!(format_for(Some("jpeg"), "transparent"), "png");
+        assert_eq!(format_for(Some("webp"), "transparent"), "webp");
+        assert_eq!(format_for(Some("jpeg"), "auto"), "jpeg");
+        assert_eq!(format_for(None, "auto"), "png");
+    }
+
+    #[test]
+    fn a_policy_refusal_is_the_requests_fault_and_an_outage_is_not() {
+        assert!(matches!(refusal(400, "{\"code\":\"moderation_blocked\"}"), AppError::BadRequest(_)));
+        assert!(matches!(refusal(400, "content_policy_violation"), AppError::BadRequest(_)));
+        assert!(matches!(refusal(503, "busy"), AppError::InternalError(_)));
     }
 
     #[test]

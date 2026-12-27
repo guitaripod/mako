@@ -594,6 +594,42 @@ check "a paid edit costs credits_per_edit" 79 "$(balance_of key_pixie pixie)"
 check "usage rows name the model that served" 1 "$(sql_value "SELECT CASE WHEN COUNT(*) >= 6 THEN 1 ELSE 0 END FROM usage_records WHERE app_id = 'pixie' AND model = 'mock'")"
 check "the paid edit's ledger line names the tier" 1 "$(sql_value "SELECT COUNT(*) FROM credit_transactions WHERE user_id = 'u-pixie' AND type = 'spend' AND description = 'Generated 1 image(s), standard'")"
 
+echo "== image work that is watched"
+watch() {
+  local path="$1" body="$2"
+  STATUS=$(curl -s -N -o "$BODY" -w '%{http_code} %{content_type}' -X POST "$BASE$path" -H "X-App-ID: pixie" \
+    -H "Authorization: Bearer key_pixie" -H "Content-Type: application/json" -H "Accept: text/event-stream" --data "$body")
+}
+events() { grep '^event: ' "$BODY" | cut -c8- | tr '\n' ' ' | sed 's/ $//'; }
+last_data() { grep '^data: ' "$BODY" | tail -1 | cut -c7- > "$BODY.last" && mv "$BODY.last" "$BODY"; }
+
+watch /v1/images/generations '{"prompt":"a harbour at dawn","aspect_ratio":"9:16","n":1}'
+check "a watched picture answers with an event stream" "200 text/event-stream; charset=utf-8" "$STATUS"
+check "it says that it started, shows a sketch and ends with the picture" "started sketch completed" "$(events)"
+last_data
+check "the last event is the answer an unwatched request gets" yes "$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print("yes" if d["data"][0]["url"].startswith("https://api.midgarcorp.cc/v1/intelligence/r2/u-pixie/") else "no")' "$BODY")"
+check "a watched picture costs what an unwatched one does" 58 "$(balance_of key_pixie pixie)"
+check "and is kept in the gallery" 1 "$(sql_value "SELECT COUNT(*) FROM stored_images WHERE app_id = 'pixie' AND prompt = 'a harbour at dawn'")"
+watch /v1/images/generations '{"prompt":"MOCK_NO_IMAGE","n":1}'
+check "a watched picture the model declines ends with an error" error "$(events | awk '{print $NF}')"
+last_data
+check "which names the status it would have had" 422 "$(json_get status)"
+check "and keeps the shape of every other error" no_image "$(json_get error/code)"
+check "a declined picture costs nothing" 58 "$(balance_of key_pixie pixie)"
+watch /v1/images/generations '{"prompt":"x","model":"max","n":1}'
+last_data
+check "a watched picture nobody can pay for ends with 402" 402 "$(json_get status)"
+check "no lock is left behind" 0 "$(sql_value "SELECT COUNT(*) FROM user_locks WHERE user_id = 'u-pixie'")"
+call POST /v1/images/generations key_pixie '{"prompt":"x","aspect_ratio":"7:5","n":1}' pixie
+check "a shape no model makes is refused" 400 "$STATUS"
+call GET /v1/images/models key_pixie "" pixie
+check "the tiers are described for clients that draw their controls from it" "standard max" "$(python3 -I -c 'import json,sys; print(" ".join(m["id"] for m in json.load(open(sys.argv[1]))["models"]))' "$BODY")"
+check "every tier has a shape" yes "$(python3 -I -c 'import json,sys; print("yes" if all(any(c["id"] == "shape" for c in m["controls"]) for m in json.load(open(sys.argv[1]))["models"]) else "no")' "$BODY")"
+call GET /v1/images/models key_free
+check "an app that prices by the model has no tiers to describe" "[]" "$(json_get models)"
+call GET /v1/images/models key_nobody "" pixie
+check "nobody unknown is told" 401 "$STATUS"
+
 echo "== purchases from builds older than MidgarStore"
 BEFORE=$(balance_of key_free)
 for path in /v1/credits/purchase/validate /v1/credits/purchase/revenuecat/validate; do

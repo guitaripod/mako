@@ -1,4 +1,4 @@
-use worker::{D1Database, Request, Response, RouteContext, Result};
+use worker::{D1Database, Env, Request, Response, RouteContext, Result};
 use crate::models::{ImageGenerationRequest, ImageEditRequest, ImageResponse, ImageData, UsageRecord, ErrorResponse, ErrorDetail};
 use crate::error::AppError;
 use crate::auth;
@@ -9,17 +9,23 @@ use crate::tenant::TenantPolicy;
 use crate::rate_limit::{check_and_acquire_lock, release_lock};
 use crate::providers::{self, ImageProvider, UnifiedImageRequest, UnifiedEditRequest};
 use crate::providers::chain::ChainProvider;
+use crate::providers::needs::{self, Needs};
+use crate::watch::Watcher;
 use crate::providers::gemini::GEMINI_UNAVAILABLE;
-use crate::edits::{self, EditPricing, Funding, Tier};
+use crate::edits::{self, ChainLink, EditPricing, Funding, Tier};
 use crate::{log_debug, log_error};
 use serde_json::json;
 use uuid::Uuid;
 use chrono::Utc;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
-pub async fn handle_generation(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+pub async fn handle_generation(req: Request, ctx: RouteContext<()>) -> Result<Response> {
+    generate(req, ctx.env, None).await
+}
+
+/// Makes pictures from words and answers with them, telling `watcher` what there is to see meanwhile.
+pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Result<Response> {
     let start_time = worker::Date::now().as_millis();
-    let env = ctx.env;
 
     let auth = {
         let db = env.d1("DB")?;
@@ -47,8 +53,11 @@ pub async fn handle_generation(mut req: Request, ctx: RouteContext<()>) -> Resul
         Err(e) => return AppError::BadRequest(format!("Invalid request body: {}", worker::Error::from(e))).to_response(),
     };
 
-    if generation_req.stream {
+    if generation_req.stream && watcher.is_none() {
         return AppError::BadRequest("Streaming is not supported yet".to_string()).to_response();
+    }
+    if let Err(e) = needs::check_shape(generation_req.aspect_ratio.as_deref()) {
+        return e.to_response();
     }
     
     let db = env.d1("DB")?;
@@ -81,6 +90,7 @@ pub async fn handle_generation(mut req: Request, ctx: RouteContext<()>) -> Resul
         output_format: Some(generation_req.output_format.clone()),
         partial_images: Some(generation_req.partial_images),
         user: generation_req.user.clone(),
+        aspect_ratio: generation_req.aspect_ratio.clone(),
     };
 
     let mut cost_estimate = provider.estimate_cost(&unified_request);
@@ -93,9 +103,9 @@ pub async fn handle_generation(mut req: Request, ctx: RouteContext<()>) -> Resul
     }
 
     if let Some(priced) = &priced {
-        let chain = edits::chain_for(&priced.tier, funding.as_ref());
-        if chain != priced.tier.chain.as_slice() {
-            provider = match ChainProvider::new(chain, &env, &policy) {
+        let chain = capable_chain(&priced.tier, funding.as_ref(), Needs::new(Some(&generation_req.background), None));
+        if chain != priced.tier.chain {
+            provider = match ChainProvider::new(&chain, &env, &policy) {
                 Ok(free) => Box::new(free),
                 Err(e) => {
                     release_claim(&db, &auth, funding.as_ref()).await;
@@ -120,7 +130,7 @@ pub async fn handle_generation(mut req: Request, ctx: RouteContext<()>) -> Resul
         "n": generation_req.n,
     }));
 
-    let provider_response = match provider.generate_image(&unified_request).await {
+    let provider_response = match provider.generate_image(&unified_request, watcher).await {
         Ok(resp) => resp,
         Err(e) => {
             let _ = release_lock(&app_id, &user_id, &db).await;
@@ -152,8 +162,6 @@ pub async fn handle_generation(mut req: Request, ctx: RouteContext<()>) -> Resul
     let served_provider = providers::provider_name(&served_model);
     
     for (i, image_bytes) in provider_response.images.iter().enumerate() {
-        let _base64_string = BASE64.encode(&image_bytes.data);
-
         if !policy.store_images {
             image_data_list.push(returned_image(&image_bytes.data, &provider_response.revised_prompts, i, &policy));
             images_stored += 1;
@@ -327,9 +335,13 @@ pub async fn handle_generation(mut req: Request, ctx: RouteContext<()>) -> Resul
     Response::from_json(&response)
 }
 
-pub async fn handle_edit(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+pub async fn handle_edit(req: Request, ctx: RouteContext<()>) -> Result<Response> {
+    edit(req, ctx.env, None).await
+}
+
+/// Changes pictures and answers with them, telling `watcher` what there is to see meanwhile.
+pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Result<Response> {
     let start_time = worker::Date::now().as_millis();
-    let env = ctx.env;
 
     let auth = {
         let db = env.d1("DB")?;
@@ -350,8 +362,11 @@ pub async fn handle_edit(mut req: Request, ctx: RouteContext<()>) -> Result<Resp
         Err(e) => return AppError::BadRequest(format!("Invalid request body: {}", e)).to_response(),
     };
 
-    if edit_req.stream {
+    if edit_req.stream && watcher.is_none() {
         return AppError::BadRequest("Streaming is not supported yet".to_string()).to_response();
+    }
+    if let Err(e) = needs::check_shape(edit_req.aspect_ratio.as_deref()) {
+        return e.to_response();
     }
     
     let db = env.d1("DB")?;
@@ -364,7 +379,7 @@ pub async fn handle_edit(mut req: Request, ctx: RouteContext<()>) -> Result<Resp
         return Ok(Response::error("Another request is already in progress", 429)?);
     }
 
-    let (provider, priced) = match image_provider(&db, &env, &policy, &app_id, &edit_req.model).await {
+    let (mut provider, priced) = match image_provider(&db, &env, &policy, &app_id, &edit_req.model).await {
         Ok(resolved) => resolved,
         Err(e) => {
             let _ = release_lock(&app_id, &user_id, &db).await;
@@ -381,6 +396,8 @@ pub async fn handle_edit(mut req: Request, ctx: RouteContext<()>) -> Result<Resp
         image: edit_req.image.clone(),
         prompt: edit_req.prompt.clone(),
         mask: edit_req.mask.clone(),
+        region: edit_req.mask_region.clone(),
+        aspect_ratio: edit_req.aspect_ratio.clone(),
         model: edit_req.model.clone(),
         n: Some(edit_req.n),
         size: Some(edit_req.size.clone()),
@@ -399,6 +416,21 @@ pub async fn handle_edit(mut req: Request, ctx: RouteContext<()>) -> Result<Resp
         cost_estimate.credits = funding.credits();
     }
 
+    if let Some(priced) = &priced {
+        let asked = Needs::new(Some(&edit_req.background), edit_req.mask_region.as_deref().or(edit_req.mask.as_deref()));
+        let chain = capable_chain(&priced.tier, None, asked);
+        if chain != priced.tier.chain {
+            provider = match ChainProvider::new(&chain, &env, &policy) {
+                Ok(capable) => Box::new(capable),
+                Err(e) => {
+                    release_claim(&db, &auth, funding.as_ref()).await;
+                    let _ = release_lock(&app_id, &user_id, &db).await;
+                    return AppError::from(e).to_response();
+                }
+            };
+        }
+    }
+
     if cost_estimate.credits > 0 {
         if let Err(e) = Ledgers::new(&env, &db).check_and_reserve_credits(&auth.account, cost_estimate.credits).await {
             let _ = release_lock(&app_id, &user_id, &db).await;
@@ -413,7 +445,7 @@ pub async fn handle_edit(mut req: Request, ctx: RouteContext<()>) -> Result<Resp
         "n": edit_req.n,
     }));
 
-    let provider_response = match provider.edit_image(&unified_request).await {
+    let provider_response = match provider.edit_image(&unified_request, watcher).await {
         Ok(resp) => resp,
         Err(e) => {
             let _ = release_lock(&app_id, &user_id, &db).await;
@@ -704,6 +736,17 @@ pub(crate) async fn record_failed_request(db: &D1Database, failed: FailedRequest
         }
         Err(e) => worker::console_log!("record_failed_request: prepare failed: {:?}", e),
     }
+}
+
+/// The models a request is served by: those of its funding that can do what it asks, else those of its tier that can,
+/// else the tier's own, which then does what it can.
+fn capable_chain(tier: &Tier, funding: Option<&Funding>, needs: Needs) -> Vec<ChainLink> {
+    let funded = needs.links(edits::chain_for(tier, funding));
+    if !funded.is_empty() {
+        return funded;
+    }
+    let capable = needs.links(&tier.chain);
+    if capable.is_empty() { tier.chain.clone() } else { capable }
 }
 
 /// A tenant with per-edit pricing (migration 035) gets its tier's model chain; every other tenant gets the provider

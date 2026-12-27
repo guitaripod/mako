@@ -3,11 +3,13 @@ use serde::{Deserialize, Serialize};
 use worker::Result;
 use crate::models::ImageUsage;
 use crate::error::AppError;
+use crate::watch::Watcher;
 
 pub mod openai;
 pub mod gemini;
 pub mod route;
 pub mod chain;
+pub mod needs;
 pub mod workers_ai;
 
 pub(crate) use gemini::split_image_input;
@@ -25,13 +27,20 @@ pub struct UnifiedImageRequest {
     pub output_format: Option<String>,
     pub partial_images: Option<u8>,
     pub user: Option<String>,
+    /// One of `needs::SHAPES`, which wins over `size`.
+    pub aspect_ratio: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnifiedEditRequest {
     pub image: Vec<String>,
     pub prompt: String,
+    /// A PNG the size of the first image whose transparent pixels may change, as OpenAI reads one.
     pub mask: Option<String>,
+    /// The same part as an opaque PNG, white where it may change and black elsewhere, as Gemini reads one.
+    pub region: Option<String>,
+    /// One of `needs::SHAPES`, which wins over `size`.
+    pub aspect_ratio: Option<String>,
     pub model: String,
     pub n: Option<u8>,
     pub size: Option<String>,
@@ -78,9 +87,10 @@ pub struct ProviderFeatures {
 
 #[async_trait(?Send)]
 pub trait ImageProvider {
-    async fn generate_image(&self, request: &UnifiedImageRequest) -> Result<ProviderResponse>;
+    /// Makes the pictures, telling `watcher` what there is to see meanwhile where the model shows anything.
+    async fn generate_image(&self, request: &UnifiedImageRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse>;
     
-    async fn edit_image(&self, request: &UnifiedEditRequest) -> Result<ProviderResponse>;
+    async fn edit_image(&self, request: &UnifiedEditRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse>;
     
     fn estimate_cost(&self, request: &UnifiedImageRequest) -> CostEstimate;
     

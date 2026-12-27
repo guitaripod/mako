@@ -926,6 +926,16 @@ paths:
         charged after an image was made); a balance below the cost is 402 before the
         provider is called. An unknown style is 400. Requests without `style` take the
         unchanged path.
+
+        **Watching.** With `Accept: text/event-stream` the answer is a stream of
+        server-sent events, here and on `/v1/images/edits`: `started`; a sketch of the
+        first image whenever the provider sends one (`sketch`, or OpenAI's own
+        `image_generation.partial_image` and `image_edit.partial_image`, each with
+        `b64_json` and `partial_image_index`); a comment line at least every 12 seconds;
+        and last `completed` with the body an unwatched request gets, or `error` with the
+        error body plus its HTTP `status`. The stream itself is always 200. A client that
+        leaves does not stop the work: the image is charged and, for a tenant that stores
+        images, found in the person's gallery.
       tags: [Images]
       requestBody:
         required: true
@@ -953,7 +963,12 @@ paths:
     post:
       operationId: editImages
       summary: Edit images (OpenAI-compatible)
-      description: Edit images using the gpt-image-1 model. Supports providing multiple reference images.
+      description: |
+        Edit images. Supports multiple reference images. A tier's client sends JSON with
+        `image` as an array of data URLs. To let only a part of the first image change, send
+        `mask` (a PNG of the first image's size, transparent where it may change; the first
+        image must then be a PNG too) and `mask_region` (the same as an opaque PNG, white
+        where it may change), since models read one or the other.
       tags: [Images]
       requestBody:
         required: true
@@ -1013,6 +1028,61 @@ paths:
           $ref: '#/components/responses/InternalServerError'
 
   # Gallery Endpoints
+  /v1/images/models:
+    get:
+      operationId: listImageModels
+      summary: What the app's image tiers can do
+      description: |
+        The controls a client may draw for each tier of the calling app, in the shape MidgarKit's
+        `MediaCatalog` reads. A control is listed only when a model behind the tier does it. An
+        app that does not sell tiers gets an empty list. May be cached for an hour.
+      tags: [Images]
+      responses:
+        '200':
+          description: The tiers, cheapest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [models]
+                properties:
+                  models:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, makes, price, references, sketches, seconds, controls]
+                      properties:
+                        id: { type: string, example: standard }
+                        name: { type: string }
+                        makes: { type: string, enum: [picture] }
+                        price: { type: integer, description: Edits one image costs }
+                        references: { type: integer, description: The most images an edit may refer to }
+                        sketches: { type: boolean }
+                        seconds: { type: number, description: About how long one image takes }
+                        controls:
+                          type: array
+                          items:
+                            type: object
+                            required: [id, kind, standard]
+                            properties:
+                              id: { type: string, example: shape }
+                              kind: { type: string, enum: [choice, region] }
+                              wire: { type: string, description: The request field, when it is not the id }
+                              standard: { description: What it is when nobody chooses }
+                              main: { type: boolean, description: Worth showing before the rest }
+                              needs_reference: { type: boolean }
+                              options:
+                                type: array
+                                items:
+                                  type: object
+                                  required: [value]
+                                  properties:
+                                    value: { description: What to send }
+                                    price: { type: number, description: How many times the tier's price it costs }
+                                    ratio: { type: number, description: Height over width }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /v1/images:
     get:
       operationId: listImages
@@ -2091,6 +2161,10 @@ components:
             - 1536x1024: Landscape format
             - 1024x1536: Portrait format
             - auto: System selects based on prompt
+        aspect_ratio:
+          type: string
+          enum: ["auto", "1:1", "4:5", "3:4", "2:3", "9:16", "5:4", "4:3", "3:2", "16:9"]
+          description: The shape to make, whatever model answers. It wins over `size`; any other value is 400.
         background:
           type: string
           enum: ["auto", "transparent", "white", "black"]
