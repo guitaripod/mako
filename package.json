@@ -12,7 +12,7 @@
     "validate:openapi": "npx @redocly/cli lint openapi.yaml --config .redocly.yaml"
   },
   "devDependencies": {
-    "wrangler": "^4.25.0"
+    "wrangler": "^4.36.0"
   },
   "allowScripts": {
     "esbuild@0.25.4": true,

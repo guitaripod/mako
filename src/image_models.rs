@@ -62,8 +62,8 @@ fn described(tier: &Tier) -> Value {
         "makes": "picture",
         "price": tier.edits,
         "references": REFERENCES,
-        "sketches": true,
-        "seconds": if is_max { 55 } else { 18 },
+        "sketches": is_max,
+        "seconds": if is_max { 38 } else { 6 },
         "controls": controls,
     })
 }
