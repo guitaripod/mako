@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use worker::{console_log, Env};
 
 use crate::error::AppError;
+use crate::providers::needs::Resolution;
 use crate::wallet::d1::D1Exec;
 
 pub const ANTHROPIC: &str = "anthropic";
@@ -125,11 +126,17 @@ pub async fn refuse_anthropic_over_ceiling(env: &Env, db: &impl D1Exec, app_id: 
     }
 }
 
-/// What `images` images from a Gemini image model cost at the standard 1K price, in millionths of a dollar, as Google's
-/// AI Studio pricing page listed them on 2026-12-09. A model not listed costs nothing here, and its requests still count.
-pub fn gemini_image_micro_usd(model: &str, images: u32) -> u64 {
+/// What `images` images from a Gemini image model cost at a size, in millionths of a dollar, as Google's AI Studio pricing
+/// page listed them on 2026-12-27. The models only ever asked for 1K have the one price. A model not listed costs nothing
+/// here, and its requests still count.
+pub fn gemini_image_micro_usd(model: &str, images: u32, resolution: Resolution) -> u64 {
     let each: u64 = match model {
-        "gemini-nano-banana-3" | "gemini-nano-banana-2.1" | "gemini-3.1-flash-lite-image" => 33_600,
+        "gemini-nano-banana-3" | "gemini-nano-banana-2.1" => match resolution {
+            Resolution::OneK => 33_600,
+            Resolution::TwoK => 50_400,
+            Resolution::FourK => 113_000,
+        },
+        "gemini-3.1-flash-lite-image" => 33_600,
         "gemini-3.1-flash-image" => 67_000,
         "gemini-3-pro-image" | "gemini-3-pro-image-preview" | "nano-banana-pro" => 134_000,
         "gemini-2.5-flash-image" => 39_000,
@@ -140,9 +147,9 @@ pub fn gemini_image_micro_usd(model: &str, images: u32) -> u64 {
 
 /// What an answered image request cost: Gemini by its per-image price, OpenAI by its token usage, Workers AI by
 /// klein 4B's list price per picture (the free daily neurons make most of them free in fact).
-pub fn image_micro_usd(provider: &str, model: &str, images: u32, usage: Option<&crate::models::ImageUsage>) -> u64 {
+pub fn image_micro_usd(provider: &str, model: &str, images: u32, resolution: Resolution, usage: Option<&crate::models::ImageUsage>) -> u64 {
     match provider {
-        "gemini" => gemini_image_micro_usd(model, images),
+        "gemini" => gemini_image_micro_usd(model, images, resolution),
         "openai" => usage.map(|u| (crate::credits::calculate_openai_cost_usd(u) * MICRO_PER_USD).ceil() as u64).unwrap_or(0),
         "workers-ai" => crate::providers::workers_ai::KLEIN_4B_MICRO_USD_PER_IMAGE * images as u64,
         _ => 0,
@@ -151,11 +158,19 @@ pub fn image_micro_usd(provider: &str, model: &str, images: u32, usage: Option<&
 
 /// Counts an answered image request that made at least one image under its provider and the tenant's share. A count
 /// that cannot be written is logged and the images still go back.
-pub async fn count_images(db: &impl D1Exec, app_id: &str, provider: &str, model: &str, images: u32, usage: Option<&crate::models::ImageUsage>) {
+pub async fn count_images(
+    db: &impl D1Exec,
+    app_id: &str,
+    provider: &str,
+    model: &str,
+    images: u32,
+    resolution: Resolution,
+    usage: Option<&crate::models::ImageUsage>,
+) {
     if images == 0 || provider.is_empty() {
         return;
     }
-    let cost = image_micro_usd(provider, model, images, usage);
+    let cost = image_micro_usd(provider, model, images, resolution, usage);
     let day = day_of(Utc::now());
     let counted = match add(db, provider, &day, cost).await {
         Ok(()) => add(db, &tenant_share(provider, app_id), &day, cost).await,
@@ -210,23 +225,25 @@ mod tests {
 
     #[test]
     fn gemini_images_cost_their_listed_price_and_unknown_models_nothing() {
-        assert_eq!(gemini_image_micro_usd("gemini-nano-banana-2.1", 1), 33_600);
-        assert_eq!(gemini_image_micro_usd("gemini-nano-banana-3", 1), 33_600);
-        assert_eq!(gemini_image_micro_usd("gemini-3.1-flash-image", 2), 134_000);
-        assert_eq!(gemini_image_micro_usd("gemini-3-pro-image", 1), 134_000);
-        assert_eq!(gemini_image_micro_usd("standard", 1), 0);
-        assert_eq!(image_micro_usd("gemini", "gemini-nano-banana-2.1", 3, None), 100_800);
-        assert_eq!(image_micro_usd("workers-ai", "@cf/black-forest-labs/flux-2-klein-4b", 2, None), 2_296);
-        assert_eq!(image_micro_usd("openai", "gpt-image-2", 1, None), 0);
-        assert_eq!(image_micro_usd("mock", "x", 1, None), 0);
+        assert_eq!(gemini_image_micro_usd("gemini-nano-banana-2.1", 1, Resolution::OneK), 33_600);
+        assert_eq!(gemini_image_micro_usd("gemini-nano-banana-3", 1, Resolution::OneK), 33_600);
+        assert_eq!(gemini_image_micro_usd("gemini-3.1-flash-image", 2, Resolution::OneK), 134_000);
+        assert_eq!(gemini_image_micro_usd("gemini-3-pro-image", 1, Resolution::OneK), 134_000);
+        assert_eq!(gemini_image_micro_usd("standard", 1, Resolution::OneK), 0);
+        assert_eq!(gemini_image_micro_usd("gemini-nano-banana-3", 2, Resolution::TwoK), 100_800);
+        assert_eq!(gemini_image_micro_usd("gemini-nano-banana-2.1", 1, Resolution::FourK), 113_000);
+        assert_eq!(image_micro_usd("gemini", "gemini-nano-banana-2.1", 3, Resolution::OneK, None), 100_800);
+        assert_eq!(image_micro_usd("workers-ai", "@cf/black-forest-labs/flux-2-klein-4b", 2, Resolution::OneK, None), 2_296);
+        assert_eq!(image_micro_usd("openai", "gpt-image-2", 1, Resolution::OneK, None), 0);
+        assert_eq!(image_micro_usd("mock", "x", 1, Resolution::OneK, None), 0);
     }
 
     #[test]
     fn image_requests_count_per_provider_and_tenant() {
         let d1 = LocalD1::migrated();
-        block_on(count_images(&d1, "pixie", "gemini", "gemini-nano-banana-2.1", 2, None));
-        block_on(count_images(&d1, "pixie", "gemini", "gemini-nano-banana-2.1", 1, None));
-        block_on(count_images(&d1, "pixie", "gemini", "gemini-nano-banana-2.1", 0, None));
+        block_on(count_images(&d1, "pixie", "gemini", "gemini-nano-banana-2.1", 2, Resolution::OneK, None));
+        block_on(count_images(&d1, "pixie", "gemini", "gemini-nano-banana-2.1", 1, Resolution::OneK, None));
+        block_on(count_images(&d1, "pixie", "gemini", "gemini-nano-banana-2.1", 0, Resolution::OneK, None));
         let today = day_of(Utc::now());
         assert_eq!(block_on(spent(&d1, "gemini", &today)).unwrap(), 100_800);
         assert_eq!(block_on(spent(&d1, "gemini:pixie", &today)).unwrap(), 100_800);

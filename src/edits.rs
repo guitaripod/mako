@@ -14,6 +14,7 @@ use worker::{D1Database, Env};
 use crate::auth::AuthedUser;
 use crate::chat_alias::{resets_at, week_key, week_start};
 use crate::error::AppError;
+use crate::providers::needs::Resolution;
 
 pub const STANDARD: &str = "standard";
 pub const MAX: &str = "max";
@@ -237,7 +238,8 @@ pub fn chain_for<'a>(tier: &'a Tier, funding: Option<&Funding>) -> &'a [ChainLin
     }
 }
 
-/// How a request of `n` images on `tier` is paid, claiming allowance edits when an allowance covers it.
+/// How a request of `n` images on `tier` is paid, claiming allowance edits when an allowance covers it. A picture larger
+/// than 1K costs its tier's price several times over, and the runway leaves it to Plus and to credits as it does Max.
 pub async fn plan_funding(
     env: &Env,
     db: &D1Database,
@@ -245,20 +247,26 @@ pub async fn plan_funding(
     pricing: &EditPricing,
     tier: &Tier,
     n: u32,
+    resolution: Resolution,
     now: DateTime<Utc>,
 ) -> Funding {
-    let edits = tier.edits * n.max(1);
+    let edits = tier.edits * resolution.times() * n.max(1);
     let premium = pricing.premium_weekly_edits > 0 && crate::handlers::credits::is_premium_user(env, db, auth).await;
     if premium {
         let week = week_key(week_start(now));
         return claim_or_pay(db, auth, pricing, Bucket::Premium, week, edits, pricing.premium_weekly_edits).await;
-    } else if tier.name == STANDARD && pricing.has_runway() {
+    } else if runway_pays(tier, resolution) && pricing.has_runway() {
         let started = runway_start(db, auth).await;
         if runway_phase(started, now, pricing.runway_days).is_open() {
             return claim_or_pay(db, auth, pricing, Bucket::Runway, day_key(now), edits, pricing.runway_daily_edits).await;
         }
     }
     Funding::Credits(edits * pricing.credits_per_edit)
+}
+
+/// Whether the runway pays for such a picture: it shows what the app does, and what costs more to make is for sale.
+fn runway_pays(tier: &Tier, resolution: Resolution) -> bool {
+    tier.name == STANDARD && !resolution.is_larger()
 }
 
 /// Takes `edits` from a bucket, or what it has left with credits for the rest, or credits for all of them when it has
@@ -511,6 +519,15 @@ mod tests {
         ]);
         assert!(parse_chain("[]").is_err());
         assert!(parse_chain("gemini").is_err());
+    }
+
+    #[test]
+    fn the_runway_pays_for_a_standard_picture_at_1k_and_nothing_dearer() {
+        let tier = |name: &str| Tier { name: name.into(), edits: 1, chain: vec![klein()], free_chain: Vec::new() };
+        assert!(runway_pays(&tier(STANDARD), Resolution::OneK));
+        assert!(!runway_pays(&tier(STANDARD), Resolution::TwoK));
+        assert!(!runway_pays(&tier(STANDARD), Resolution::FourK));
+        assert!(!runway_pays(&tier(MAX), Resolution::OneK));
     }
 
     fn klein() -> ChainLink {

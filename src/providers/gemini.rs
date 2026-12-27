@@ -9,7 +9,7 @@ use crate::handlers::chat::Provider;
 use super::{ImageProvider, UnifiedImageRequest, UnifiedEditRequest, ProviderResponse, ImageBytes, CostEstimate, ProviderFeatures};
 use crate::models::ImageUsage;
 use crate::watch::{self, Watcher};
-use super::needs::{self, Needs};
+use super::needs::{self, Needs, Resolution};
 
 const MAX_IMAGE_ATTEMPTS: usize = 3;
 
@@ -137,8 +137,10 @@ struct ThinkingConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ImageConfig {
-    #[serde(rename = "aspectRatio")]
-    aspect_ratio: String,
+    #[serde(rename = "aspectRatio", skip_serializing_if = "Option::is_none")]
+    aspect_ratio: Option<String>,
+    #[serde(rename = "imageSize", skip_serializing_if = "Option::is_none")]
+    image_size: Option<String>,
 }
 
 /// Gemini's aspect ratio for one of the sizes OpenAI's image API takes, so a client asks both providers the same
@@ -244,10 +246,13 @@ impl GeminiProvider {
         Self { api_key, model: GeminiImageModel::NanoBanana2, routing: Routing::direct() }
     }
 
-    fn image_generation_config(aspect_ratio: Option<&str>) -> Option<GenerationConfig> {
+    /// Nothing is said of the shape or the size unless one was asked for, so the older models read what they always did.
+    fn image_generation_config(aspect_ratio: Option<&str>, resolution: Resolution) -> Option<GenerationConfig> {
+        let image_size = resolution.is_larger().then(|| resolution.name().to_string());
+        let is_told = aspect_ratio.is_some() || image_size.is_some();
         Some(GenerationConfig {
             response_modalities: vec!["TEXT".to_string(), "IMAGE".to_string()],
-            image_config: aspect_ratio.map(|ratio| ImageConfig { aspect_ratio: ratio.to_string() }),
+            image_config: is_told.then(|| ImageConfig { aspect_ratio: aspect_ratio.map(str::to_string), image_size }),
             thinking_config: None,
         })
     }
@@ -350,10 +355,16 @@ impl GeminiProvider {
     }
 
     /// The images and the model that made them.
-    async fn generate_images(&self, parts: Vec<GeminiPart>, aspect_ratio: Option<&str>, watcher: Option<&Watcher>) -> Result<(Vec<ImageBytes>, &'static str)> {
+    async fn generate_images(
+        &self,
+        parts: Vec<GeminiPart>,
+        aspect_ratio: Option<&str>,
+        resolution: Resolution,
+        watcher: Option<&Watcher>,
+    ) -> Result<(Vec<ImageBytes>, &'static str)> {
         let request_body = GeminiRequest {
             contents: vec![GeminiContent { parts }],
-            generation_config: Self::image_generation_config(aspect_ratio),
+            generation_config: Self::image_generation_config(aspect_ratio, resolution),
         };
 
         let mut failure = ImageFailure::Declined("no response".to_string());
@@ -468,6 +479,7 @@ struct Interaction<'a> {
     region: Option<&'a str>,
     is_cutout: bool,
     aspect_ratio: Option<&'static str>,
+    resolution: Resolution,
 }
 
 impl Interaction<'_> {
@@ -489,7 +501,7 @@ impl Interaction<'_> {
             }));
         }
         input.push(serde_json::json!({ "type": "text", "text": self.prompt }));
-        let mut format = serde_json::json!({ "type": "image" });
+        let mut format = serde_json::json!({ "type": "image", "image_size": self.resolution.name() });
         if self.is_cutout {
             format["background"] = "transparent".into();
             format["mime_type"] = "image/png".into();
@@ -548,10 +560,10 @@ impl ImageProvider for GeminiProvider {
         let needs = Needs::new(request.background.as_deref(), None);
         for _ in 0..n {
             let (images, model) = if needs.cutout && self.model == GeminiImageModel::NanoBanana3 {
-                self.interact(&Interaction { prompt: &request.prompt, images: &[], region: None, is_cutout: true, aspect_ratio }).await?
+                self.interact(&Interaction { prompt: &request.prompt, images: &[], region: None, is_cutout: true, aspect_ratio, resolution: request.resolution }).await?
             } else {
                 let parts = vec![GeminiPart::Text { text: request.prompt.clone() }];
-                self.generate_images(parts, aspect_ratio, watcher.filter(|_| n == 1)).await?
+                self.generate_images(parts, aspect_ratio, request.resolution, watcher.filter(|_| n == 1)).await?
             };
             served_by = Some(model.to_string());
             for image in images {
@@ -595,9 +607,9 @@ impl ImageProvider for GeminiProvider {
 
         for _ in 0..n {
             let (images, model) = if (is_cutout || region.is_some()) && self.model == GeminiImageModel::NanoBanana3 {
-                self.interact(&Interaction { prompt: &request.prompt, images: &request.image, region, is_cutout, aspect_ratio }).await?
+                self.interact(&Interaction { prompt: &request.prompt, images: &request.image, region, is_cutout, aspect_ratio, resolution: request.resolution }).await?
             } else {
-                self.generate_images(parts.clone(), aspect_ratio, watcher.filter(|_| n == 1)).await?
+                self.generate_images(parts.clone(), aspect_ratio, request.resolution, watcher.filter(|_| n == 1)).await?
             };
             served_by = Some(model.to_string());
             for image in images {
@@ -781,7 +793,7 @@ mod tests {
     #[test]
     fn a_painted_region_is_sent_as_a_mask_of_the_first_photo_and_nothing_is_kept() {
         let images = vec!["data:image/jpeg;base64,PHOTO".to_string(), "data:image/png;base64,HAT".to_string()];
-        let ask = Interaction { prompt: "a hat", images: &images, region: Some("data:image/png;base64,MASK"), is_cutout: false, aspect_ratio: Some("1:1") };
+        let ask = Interaction { prompt: "a hat", images: &images, region: Some("data:image/png;base64,MASK"), is_cutout: false, aspect_ratio: Some("1:1"), resolution: Resolution::OneK };
         let body = ask.body("gemini-nano-banana-3").unwrap();
         assert_eq!(body["store"], false);
         assert_eq!(body["input"][0]["annotations"][0]["reference_type"], "base_image");
@@ -790,9 +802,10 @@ mod tests {
         assert_eq!(body["input"][2]["data"], "MASK");
         assert_eq!(body["input"][3]["text"], "a hat");
         assert!(body["response_format"].get("aspect_ratio").is_none());
-        let cutout = Interaction { prompt: "a fox", images: &[], region: None, is_cutout: true, aspect_ratio: Some("1:1") };
+        assert_eq!(body["response_format"]["image_size"], "1K");
+        let cutout = Interaction { prompt: "a fox", images: &[], region: None, is_cutout: true, aspect_ratio: Some("1:1"), resolution: Resolution::TwoK };
         let body = cutout.body("gemini-nano-banana-3").unwrap();
-        assert_eq!(body["response_format"], serde_json::json!({"type":"image","background":"transparent","mime_type":"image/png","aspect_ratio":"1:1"}));
+        assert_eq!(body["response_format"], serde_json::json!({"type":"image","image_size":"2K","background":"transparent","mime_type":"image/png","aspect_ratio":"1:1"}));
     }
 
     #[test]
@@ -807,11 +820,13 @@ mod tests {
     }
 
     #[test]
-    fn the_image_config_is_sent_only_with_an_aspect_ratio() {
-        let plain = serde_json::to_value(GeminiProvider::image_generation_config(None)).unwrap();
-        assert!(plain.get("imageConfig").is_none());
-        let shaped = serde_json::to_value(GeminiProvider::image_generation_config(Some("2:3"))).unwrap();
-        assert_eq!(shaped["imageConfig"]["aspectRatio"], "2:3");
+    fn the_image_config_says_only_what_was_asked_for() {
+        let config = |ratio, size| serde_json::to_value(GeminiProvider::image_generation_config(ratio, size)).unwrap();
+        assert!(config(None, Resolution::OneK).get("imageConfig").is_none());
+        assert_eq!(config(None, Resolution::FourK)["imageConfig"], serde_json::json!({"imageSize": "4K"}));
+        assert_eq!(config(Some("9:16"), Resolution::TwoK)["imageConfig"], serde_json::json!({"aspectRatio": "9:16", "imageSize": "2K"}));
+        let shaped = config(Some("2:3"), Resolution::OneK);
+        assert_eq!(shaped["imageConfig"], serde_json::json!({"aspectRatio": "2:3"}));
         assert_eq!(shaped["responseModalities"], serde_json::json!(["TEXT", "IMAGE"]));
     }
 

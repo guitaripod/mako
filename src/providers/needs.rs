@@ -1,5 +1,7 @@
 //! What a request asks for that only some image models can do, and the shapes every model is asked for in its own words.
 
+use serde::{Deserialize, Serialize};
+
 use crate::edits::ChainLink;
 use crate::error::AppError;
 
@@ -31,6 +33,54 @@ pub fn check_shape(requested: Option<&str>) -> Result<(), AppError> {
     Err(AppError::BadRequest(format!("aspect_ratio must be auto or one of {known}")))
 }
 
+/// How large a picture is asked for. A larger one costs more edits, following what it costs to make: Google asks 1.5 times
+/// the price of 1K for 2K and 3.4 times for 4K (Midgar D84).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Resolution {
+    #[default]
+    #[serde(rename = "1K")]
+    OneK,
+    #[serde(rename = "2K")]
+    TwoK,
+    #[serde(rename = "4K")]
+    FourK,
+}
+
+impl Resolution {
+    pub const ALL: [Resolution; 3] = [Resolution::OneK, Resolution::TwoK, Resolution::FourK];
+
+    /// The size a client named, 1K for no word at all, and a refusal for one nobody makes, before anything is paid for.
+    pub fn requested(name: Option<&str>) -> Result<Self, AppError> {
+        let Some(name) = name else { return Ok(Self::OneK) };
+        Self::ALL
+            .into_iter()
+            .find(|size| size.name() == name)
+            .ok_or_else(|| AppError::BadRequest("resolution must be one of 1K, 2K, 4K".to_string()))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Resolution::OneK => "1K",
+            Resolution::TwoK => "2K",
+            Resolution::FourK => "4K",
+        }
+    }
+
+    /// How many times its tier's price a picture of this size costs.
+    pub fn times(self) -> u32 {
+        match self {
+            Resolution::OneK => 1,
+            Resolution::TwoK => 2,
+            Resolution::FourK => 4,
+        }
+    }
+
+    /// Every model makes 1K and none has to be told to.
+    pub fn is_larger(self) -> bool {
+        self != Resolution::OneK
+    }
+}
+
 /// The sides of a picture of this shape with no more than `most` pixels and no side over `longest`, in multiples of 16.
 pub fn sides(across: u32, down: u32, most: u32, longest: u32) -> (u32, u32) {
     let ratio = across as f64 / down as f64;
@@ -45,17 +95,30 @@ pub struct Needs {
     pub cutout: bool,
     /// Only a painted part of the picture may change.
     pub region: bool,
+    /// How large it is to be.
+    pub resolution: Resolution,
 }
 
 impl Needs {
     pub fn new(background: Option<&str>, mask: Option<&str>) -> Self {
-        Self { cutout: background == Some("transparent"), region: mask.is_some_and(|mask| !mask.is_empty()) }
+        Self {
+            cutout: background == Some("transparent"),
+            region: mask.is_some_and(|mask| !mask.is_empty()),
+            resolution: Resolution::OneK,
+        }
+    }
+
+    pub fn at(self, resolution: Resolution) -> Self {
+        Self { resolution, ..self }
     }
 
     fn met_by(self, model: &str) -> bool {
         let sunburst = model.starts_with("gpt-image-2.5") || model.starts_with("gpt-image-2.6");
         let nano = model == "gemini-nano-banana-3";
-        (!self.cutout || sunburst || nano) && (!self.region || sunburst || nano || model.starts_with("gpt-image"))
+        let sizes = nano || model == "gemini-nano-banana-2.1";
+        (!self.cutout || sunburst || nano)
+            && (!self.region || sunburst || nano || model.starts_with("gpt-image"))
+            && (!self.resolution.is_larger() || sizes)
     }
 
     /// The links of a chain that can do what is asked. None at all means the chain cannot.
@@ -88,6 +151,27 @@ mod tests {
         assert_eq!(models(Needs::new(None, Some("data")), STANDARD), ["gemini-nano-banana-3", "gpt-image-2"]);
         assert_eq!(models(Needs::new(Some("transparent"), Some("data")), MAX), ["gpt-image-2.6-sunburst"]);
         assert!(models(Needs::new(Some("transparent"), None), r#"["@cf/black-forest-labs/flux-2-klein-4b"]"#).is_empty());
+    }
+
+    #[test]
+    fn a_larger_picture_goes_only_to_the_models_whose_price_for_it_is_known() {
+        let large = Needs::default().at(Resolution::FourK);
+        assert_eq!(models(large, STANDARD), ["gemini-nano-banana-3", "gemini-nano-banana-2.1"]);
+        assert_eq!(models(Needs::new(Some("transparent"), None).at(Resolution::TwoK), STANDARD), ["gemini-nano-banana-3"]);
+        assert!(models(large, MAX).is_empty());
+        assert!(models(large, r#"["@cf/black-forest-labs/flux-2-klein-4b"]"#).is_empty());
+        assert_eq!(models(Needs::default().at(Resolution::OneK), MAX).len(), 2);
+    }
+
+    #[test]
+    fn a_size_is_read_by_its_name_and_any_other_word_is_refused() {
+        assert_eq!(Resolution::requested(None).unwrap(), Resolution::OneK);
+        for size in Resolution::ALL {
+            assert_eq!(Resolution::requested(Some(size.name())).unwrap(), size);
+        }
+        for name in ["", "2k", "8K", "2048", "auto"] {
+            assert!(Resolution::requested(Some(name)).is_err(), "{name}");
+        }
     }
 
     #[test]

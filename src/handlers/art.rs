@@ -16,6 +16,7 @@ use crate::handlers::images_v2::{
     credit_check_failure_response, provider_failure_response, record_failed_request, FailedRequest,
 };
 use crate::providers::{self, ImageProvider, ProviderResponse, UnifiedImageRequest};
+use crate::providers::needs::Resolution;
 use crate::providers::workers_ai::{WorkersAiProvider, KLEIN_4B};
 use crate::rate_limit::{check_and_acquire_lock, release_lock};
 use crate::tenant::TenantPolicy;
@@ -121,6 +122,7 @@ async fn run(
         partial_images: None,
         user: None,
         aspect_ratio: None,
+        resolution: Resolution::OneK,
     };
 
     let unit = match policy.art_credits {
@@ -185,7 +187,7 @@ async fn run(
     }).await;
 
     record_usage(db, auth, &served_name, &served_model, stored_prompt, produced, &provider_response, start_time).await;
-    crate::spend::count_images(db, &auth.app_id, &served_name, &served_model, produced, provider_response.usage.as_ref()).await;
+    crate::spend::count_images(db, &auth.app_id, &served_name, &served_model, produced, Resolution::OneK, provider_response.usage.as_ref()).await;
 
     let data: Vec<Value> = provider_response
         .images

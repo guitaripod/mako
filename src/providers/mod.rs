@@ -29,6 +29,7 @@ pub struct UnifiedImageRequest {
     pub user: Option<String>,
     /// One of `needs::SHAPES`, which wins over `size`.
     pub aspect_ratio: Option<String>,
+    pub resolution: needs::Resolution,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +42,7 @@ pub struct UnifiedEditRequest {
     pub region: Option<String>,
     /// One of `needs::SHAPES`, which wins over `size`.
     pub aspect_ratio: Option<String>,
+    pub resolution: needs::Resolution,
     pub model: String,
     pub n: Option<u8>,
     pub size: Option<String>,

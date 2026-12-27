@@ -74,6 +74,9 @@ pub struct ImageGenerationRequest {
     /// The shape to make, `providers::needs::SHAPES`; absent leaves it to `size` and the model.
     #[serde(default)]
     pub aspect_ratio: Option<String>,
+    /// How large, `providers::needs::Resolution`; absent is 1K.
+    #[serde(default)]
+    pub resolution: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +111,9 @@ pub struct ImageEditRequest {
     pub is_public: Option<bool>,
     #[serde(default)]
     pub aspect_ratio: Option<String>,
+    /// How large, `providers::needs::Resolution`; absent is 1K.
+    #[serde(default)]
+    pub resolution: Option<String>,
     /// `mask` again for models that read black and white instead of transparency: white may change.
     #[serde(default)]
     pub mask_region: Option<String>,

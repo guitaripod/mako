@@ -9,7 +9,7 @@ use crate::tenant::TenantPolicy;
 use crate::rate_limit::{check_and_acquire_lock, release_lock};
 use crate::providers::{self, ImageProvider, UnifiedImageRequest, UnifiedEditRequest};
 use crate::providers::chain::ChainProvider;
-use crate::providers::needs::{self, Needs};
+use crate::providers::needs::{self, Needs, Resolution};
 use crate::watch::Watcher;
 use crate::providers::gemini::GEMINI_UNAVAILABLE;
 use crate::edits::{self, ChainLink, EditPricing, Funding, Tier};
@@ -59,6 +59,10 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
     if let Err(e) = needs::check_shape(generation_req.aspect_ratio.as_deref()) {
         return e.to_response();
     }
+    let resolution = match Resolution::requested(generation_req.resolution.as_deref()) {
+        Ok(resolution) => resolution,
+        Err(e) => return e.to_response(),
+    };
     
     let db = env.d1("DB")?;
     let policy = match TenantPolicy::load(&db, &app_id).await {
@@ -91,19 +95,25 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
         partial_images: Some(generation_req.partial_images),
         user: generation_req.user.clone(),
         aspect_ratio: generation_req.aspect_ratio.clone(),
+        resolution,
     };
+    let needs = Needs::new(Some(&generation_req.background), None).at(resolution);
+    if let Err(e) = check_size_is_sold(priced.as_ref(), needs) {
+        let _ = release_lock(&app_id, &user_id, &db).await;
+        return e.to_response();
+    }
 
     let mut cost_estimate = provider.estimate_cost(&unified_request);
     if let Some(flat) = get_flat_capability_cost(&app_id, "image.generate", &db).await {
         cost_estimate.credits = flat;
     }
-    let funding = plan_funding(&env, &db, &auth, priced.as_ref(), generation_req.n).await;
+    let funding = plan_funding(&env, &db, &auth, priced.as_ref(), generation_req.n, resolution).await;
     if let Some(funding) = &funding {
         cost_estimate.credits = funding.credits();
     }
 
     if let Some(priced) = &priced {
-        let chain = capable_chain(&priced.tier, funding.as_ref(), Needs::new(Some(&generation_req.background), None));
+        let chain = capable_chain(&priced.tier, funding.as_ref(), needs);
         if chain != priced.tier.chain {
             provider = match ChainProvider::new(&chain, &env, &policy) {
                 Ok(free) => Box::new(free),
@@ -145,7 +155,7 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
                 provider: provider.get_name(),
                 model: &generation_req.model,
                 prompt: policy.prompt_for_storage(&generation_req.prompt),
-                size: &generation_req.size,
+                size: recorded_size(&generation_req.size, resolution),
                 quality: &generation_req.quality,
                 image_count: generation_req.n,
                 input_images_count: None,
@@ -175,7 +185,7 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
             &image_bytes.data,
             &generation_req.prompt,
             &served_model,
-            &generation_req.size,
+            recorded_size(&generation_req.size, resolution),
             Some(&generation_req.quality),
             served_provider,
         ).await {
@@ -241,7 +251,7 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
     }
     let actual_credits_to_charge = settle(&db, &auth, funding.as_ref().zip(priced.as_ref()), cost_estimate.credits, images_stored, generation_req.n as u32).await;
     if actual_credits_to_charge > 0 {
-        let description = charge_description("Generated", images_stored, &served_model, priced.as_ref());
+        let description = charge_description("Generated", images_stored, &served_model, priced.as_ref(), resolution);
         
         if let Err(e) = Ledgers::new(&env, &db).deduct_credits_keyed(
             &auth.account,
@@ -268,7 +278,7 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
         request_type: "generation".to_string(),
         model: served_model.clone(),
         prompt: policy.prompt_for_storage(&generation_req.prompt).to_string(),
-        image_size: generation_req.size.clone(),
+        image_size: recorded_size(&generation_req.size, resolution).to_string(),
         image_quality: generation_req.quality.clone(),
         image_count: generation_req.n,
         input_images_count: None,
@@ -320,7 +330,7 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
         .run()
         .await?;
 
-    crate::spend::count_images(&db, &app_id, providers::provider_name(&served_model), &served_model, images_stored, usage).await;
+    crate::spend::count_images(&db, &app_id, providers::provider_name(&served_model), &served_model, images_stored, resolution, usage).await;
     let _ = release_lock(&app_id, &user_id, &db).await;
 
     let response = ImageResponse {
@@ -369,6 +379,10 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
     if let Err(e) = needs::check_shape(edit_req.aspect_ratio.as_deref()) {
         return e.to_response();
     }
+    let resolution = match Resolution::requested(edit_req.resolution.as_deref()) {
+        Ok(resolution) => resolution,
+        Err(e) => return e.to_response(),
+    };
     
     let db = env.d1("DB")?;
     let policy = match TenantPolicy::load(&db, &app_id).await {
@@ -399,6 +413,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
         mask: edit_req.mask.clone(),
         region: edit_req.mask_region.clone(),
         aspect_ratio: edit_req.aspect_ratio.clone(),
+        resolution,
         model: edit_req.model.clone(),
         n: Some(edit_req.n),
         size: Some(edit_req.size.clone()),
@@ -410,16 +425,20 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
         partial_images: Some(edit_req.partial_images),
         user: edit_req.user.clone(),
     };
+    let needs = Needs::new(Some(&edit_req.background), edit_req.mask_region.as_deref().or(edit_req.mask.as_deref())).at(resolution);
+    if let Err(e) = check_size_is_sold(priced.as_ref(), needs) {
+        let _ = release_lock(&app_id, &user_id, &db).await;
+        return e.to_response();
+    }
 
     let mut cost_estimate = provider.estimate_edit_cost(&unified_request);
-    let funding = plan_funding(&env, &db, &auth, priced.as_ref(), edit_req.n).await;
+    let funding = plan_funding(&env, &db, &auth, priced.as_ref(), edit_req.n, resolution).await;
     if let Some(funding) = &funding {
         cost_estimate.credits = funding.credits();
     }
 
     if let Some(priced) = &priced {
-        let asked = Needs::new(Some(&edit_req.background), edit_req.mask_region.as_deref().or(edit_req.mask.as_deref()));
-        let chain = capable_chain(&priced.tier, None, asked);
+        let chain = capable_chain(&priced.tier, None, needs);
         if chain != priced.tier.chain {
             provider = match ChainProvider::new(&chain, &env, &policy) {
                 Ok(capable) => Box::new(capable),
@@ -461,7 +480,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
                 provider: provider.get_name(),
                 model: &edit_req.model,
                 prompt: policy.prompt_for_storage(&edit_req.prompt),
-                size: &edit_req.size,
+                size: recorded_size(&edit_req.size, resolution),
                 quality: &edit_req.quality,
                 image_count: edit_req.n,
                 input_images_count: Some(edit_req.image.len() as u8),
@@ -491,7 +510,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
             &image_bytes.data,
             &edit_req.prompt,
             &served_model,
-            &edit_req.size,
+            recorded_size(&edit_req.size, resolution),
             Some(&edit_req.quality),
             served_provider,
         ).await {
@@ -557,7 +576,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
     }
     let actual_credits_to_charge = settle(&db, &auth, funding.as_ref().zip(priced.as_ref()), cost_estimate.credits, images_stored, edit_req.n as u32).await;
     if actual_credits_to_charge > 0 {
-        let description = charge_description("Edited", images_stored, &served_model, priced.as_ref());
+        let description = charge_description("Edited", images_stored, &served_model, priced.as_ref(), resolution);
         
         if let Err(e) = Ledgers::new(&env, &db).deduct_credits_keyed(
             &auth.account,
@@ -584,7 +603,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
         request_type: "edit".to_string(),
         model: served_model.clone(),
         prompt: policy.prompt_for_storage(&edit_req.prompt).to_string(),
-        image_size: edit_req.size.clone(),
+        image_size: recorded_size(&edit_req.size, resolution).to_string(),
         image_quality: edit_req.quality.clone(),
         image_count: edit_req.n,
         input_images_count: Some(edit_req.image.len() as u8),
@@ -636,7 +655,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
         .run()
         .await?;
 
-    crate::spend::count_images(&db, &app_id, providers::provider_name(&served_model), &served_model, images_stored, usage).await;
+    crate::spend::count_images(&db, &app_id, providers::provider_name(&served_model), &served_model, images_stored, resolution, usage).await;
     let _ = release_lock(&app_id, &user_id, &db).await;
 
     let response = ImageResponse {
@@ -774,9 +793,31 @@ async fn image_provider(
     Ok((Box::new(chain), Some(Priced { pricing, tier })))
 }
 
-async fn plan_funding(env: &worker::Env, db: &D1Database, auth: &auth::AuthedUser, priced: Option<&Priced>, n: u8) -> Option<Funding> {
+/// Refuses a picture larger than 1K where nothing prices it: from a tenant that charges by the model, or a tier whose
+/// models have no price for that size. Sold as asked for, it would be a small picture at a large one's price.
+fn check_size_is_sold(priced: Option<&Priced>, needs: Needs) -> std::result::Result<(), AppError> {
+    let is_sold = || priced.is_some_and(|priced| !needs.links(&priced.tier.chain).is_empty());
+    if !needs.resolution.is_larger() || is_sold() {
+        return Ok(());
+    }
+    Err(AppError::BadRequest(format!("{} pictures are not offered here", needs.resolution.name())))
+}
+
+/// The size a picture is kept and counted under: the one it was sold at when that is more than 1K, else the one named.
+fn recorded_size(named: &str, resolution: Resolution) -> &str {
+    if resolution.is_larger() { resolution.name() } else { named }
+}
+
+async fn plan_funding(
+    env: &worker::Env,
+    db: &D1Database,
+    auth: &auth::AuthedUser,
+    priced: Option<&Priced>,
+    n: u8,
+    resolution: Resolution,
+) -> Option<Funding> {
     let priced = priced?;
-    Some(edits::plan_funding(env, db, auth, &priced.pricing, &priced.tier, n as u32, Utc::now()).await)
+    Some(edits::plan_funding(env, db, auth, &priced.pricing, &priced.tier, n as u32, resolution, Utc::now()).await)
 }
 
 async fn release_claim(db: &D1Database, auth: &auth::AuthedUser, funding: Option<&Funding>) {
@@ -814,8 +855,9 @@ fn served_model(response: &providers::ProviderResponse, requested: &str) -> Stri
 }
 
 /// The ledger line of a charge: a per-edit tenant's names the tier, every other the model.
-fn charge_description(verb: &str, images: u32, served_model: &str, priced: Option<&Priced>) -> String {
+fn charge_description(verb: &str, images: u32, served_model: &str, priced: Option<&Priced>, resolution: Resolution) -> String {
     match priced {
+        Some(priced) if resolution.is_larger() => format!("{} {} image(s), {} {}", verb, images, priced.tier.name, resolution.name()),
         Some(priced) => format!("{} {} image(s), {}", verb, images, priced.tier.name),
         None => format!("{} {} image(s) using {}", verb, images, served_model),
     }

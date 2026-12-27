@@ -7,7 +7,7 @@ use worker::{D1Database, Request, Response, Result, RouteContext};
 use crate::auth;
 use crate::edits::{self, EditPricing, Tier};
 use crate::error::AppError;
-use crate::providers::needs::{Needs, SHAPES};
+use crate::providers::needs::{Needs, Resolution, SHAPES};
 
 /// The most pictures one press makes.
 const MOST_AT_ONCE: u8 = 4;
@@ -19,14 +19,22 @@ pub async fn list(req: Request, ctx: RouteContext<()>) -> Result<Response> {
         Ok(auth) => auth,
         Err(e) => return e.to_response(),
     };
+    let quotes_sizes = quotes_sizes(&req);
     match tiers(&db, &auth.app_id).await {
         Ok(tiers) => {
-            let mut response = Response::from_json(&json!({ "models": tiers.iter().map(described).collect::<Vec<_>>() }))?;
+            let models: Vec<Value> = tiers.iter().map(|tier| described(tier, quotes_sizes)).collect();
+            let mut response = Response::from_json(&json!({ "models": models }))?;
             response.headers_mut().set("Cache-Control", "private, max-age=3600")?;
             Ok(response)
         }
         Err(e) => e.to_response(),
     }
+}
+
+/// Whether the client says what a larger picture costs before it asks for one (`?sizes=1`). PixiePocket before 1.13 counts
+/// a tier's price and the number of pictures only, so to it a 4K picture would look like one edit and take four.
+fn quotes_sizes(req: &Request) -> bool {
+    req.url().is_ok_and(|url| url.query_pairs().any(|(name, value)| name == "sizes" && value == "1"))
 }
 
 /// The tiers an app sells, or none for one that prices by the model.
@@ -43,17 +51,20 @@ async fn tiers(db: &D1Database, app_id: &str) -> std::result::Result<Vec<Tier>, 
     Ok(tiers)
 }
 
-fn described(tier: &Tier) -> Value {
+fn described(tier: &Tier, quotes_sizes: bool) -> Value {
     let is_max = tier.name == edits::MAX;
     let can = |needs: Needs| !needs.links(&tier.chain).is_empty();
     let mut controls = vec![shape(), count()];
-    if can(Needs { cutout: true, region: false }) {
+    if quotes_sizes && can(Needs::default().at(Resolution::FourK)) {
+        controls.insert(1, resolution());
+    }
+    if can(Needs { cutout: true, ..Needs::default() }) {
         controls.push(json!({
             "id": "background", "kind": "choice", "standard": "auto",
             "options": [{ "value": "auto" }, { "value": "transparent" }],
         }));
     }
-    if can(Needs { cutout: false, region: true }) {
+    if can(Needs { region: true, ..Needs::default() }) {
         controls.push(json!({ "id": "region", "kind": "region", "wire": "mask", "standard": false, "needs_reference": true }));
     }
     json!({
@@ -74,6 +85,12 @@ fn shape() -> Value {
     json!({ "id": "shape", "kind": "choice", "wire": "aspect_ratio", "standard": "auto", "main": true, "options": options })
 }
 
+/// The sizes, each with how many times the tier's price it costs.
+fn resolution() -> Value {
+    let options = Resolution::ALL.map(|size| json!({ "value": size.name(), "price": size.times() }));
+    json!({ "id": "resolution", "kind": "choice", "standard": Resolution::OneK.name(), "options": options })
+}
+
 fn count() -> Value {
     let options: Vec<Value> = (1..=MOST_AT_ONCE).map(|n| json!({ "value": n, "price": n })).collect();
     json!({ "id": "count", "kind": "choice", "wire": "n", "standard": 1, "options": options })
@@ -85,8 +102,12 @@ mod tests {
     use crate::edits::parse_chain;
 
     fn controls(name: &str, chain: &str) -> Vec<String> {
+        controls_for(name, chain, false)
+    }
+
+    fn controls_for(name: &str, chain: &str, quotes_sizes: bool) -> Vec<String> {
         let tier = Tier { name: name.into(), edits: 1, chain: parse_chain(chain).unwrap(), free_chain: Vec::new() };
-        let described = described(&tier);
+        let described = described(&tier, quotes_sizes);
         described["controls"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
     }
 
@@ -95,6 +116,16 @@ mod tests {
         assert_eq!(controls("standard", r#"["gemini-nano-banana-3","gpt-image-2:medium"]"#), ["shape", "count", "background", "region"]);
         assert_eq!(controls("standard", r#"["gemini-nano-banana-2.1"]"#), ["shape", "count"]);
         assert_eq!(controls("max", r#"["gpt-image-2:high"]"#), ["shape", "count", "region"]);
+    }
+
+    #[test]
+    fn sizes_are_offered_only_to_who_says_what_they_cost_and_only_where_a_model_has_them() {
+        let standard = r#"["gemini-nano-banana-3","gemini-nano-banana-2.1","gpt-image-2:medium"]"#;
+        assert_eq!(controls_for("standard", standard, true), ["shape", "resolution", "count", "background", "region"]);
+        assert!(!controls_for("standard", standard, false).contains(&"resolution".to_string()));
+        assert!(!controls_for("max", r#"["gpt-image-2.6-sunburst:high","gemini-3-pro-image"]"#, true).contains(&"resolution".to_string()));
+        let prices: Vec<i64> = resolution()["options"].as_array().unwrap().iter().map(|o| o["price"].as_i64().unwrap()).collect();
+        assert_eq!(prices, [1, 2, 4]);
     }
 
     #[test]
