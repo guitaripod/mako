@@ -112,6 +112,20 @@ impl Needs {
         Self { resolution, ..self }
     }
 
+    /// Refuses a size that would not come out as it is sold. A picture changed inside a painted region keeps the size of the
+    /// photo whatever is asked (measured 2026-12-27), and more than one JPEG of 10 MB or a cut-out of 25 is more than a
+    /// Worker's memory holds.
+    pub fn check_size(self, n: u8) -> Result<(), AppError> {
+        let reason = match self.resolution {
+            Resolution::OneK => return Ok(()),
+            _ if self.region => "a painted part keeps the size of its photo",
+            Resolution::FourK if n > 1 => "4K pictures are made one at a time",
+            Resolution::FourK if self.cutout => "a cut-out is made at up to 2K",
+            _ => return Ok(()),
+        };
+        Err(AppError::BadRequest(reason.to_string()))
+    }
+
     fn met_by(self, model: &str) -> bool {
         let sunburst = model.starts_with("gpt-image-2.5") || model.starts_with("gpt-image-2.6");
         let nano = model == "gemini-nano-banana-3";
@@ -161,6 +175,22 @@ mod tests {
         assert!(models(large, MAX).is_empty());
         assert!(models(large, r#"["@cf/black-forest-labs/flux-2-klein-4b"]"#).is_empty());
         assert_eq!(models(Needs::default().at(Resolution::OneK), MAX).len(), 2);
+    }
+
+    #[test]
+    fn a_size_that_would_not_come_out_is_refused() {
+        let plain = Needs::default();
+        let cutout = Needs { cutout: true, ..plain };
+        let region = Needs { region: true, ..plain };
+        for (needs, n) in [(plain, 4), (cutout, 4), (region, 4)] {
+            assert!(needs.at(Resolution::OneK).check_size(n).is_ok());
+        }
+        assert!(plain.at(Resolution::TwoK).check_size(4).is_ok());
+        assert!(cutout.at(Resolution::TwoK).check_size(1).is_ok());
+        assert!(region.at(Resolution::TwoK).check_size(1).is_err());
+        assert!(plain.at(Resolution::FourK).check_size(1).is_ok());
+        assert!(plain.at(Resolution::FourK).check_size(2).is_err());
+        assert!(cutout.at(Resolution::FourK).check_size(1).is_err());
     }
 
     #[test]

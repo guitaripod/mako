@@ -7,6 +7,7 @@ use crate::watch::Watcher;
 
 pub mod openai;
 pub mod gemini;
+mod lifted;
 pub mod route;
 pub mod chain;
 pub mod needs;

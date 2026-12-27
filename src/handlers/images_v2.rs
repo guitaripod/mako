@@ -98,7 +98,7 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
         resolution,
     };
     let needs = Needs::new(Some(&generation_req.background), None).at(resolution);
-    if let Err(e) = check_size_is_sold(priced.as_ref(), needs) {
+    if let Err(e) = check_size_is_sold(priced.as_ref(), needs, generation_req.n) {
         let _ = release_lock(&app_id, &user_id, &db).await;
         return e.to_response();
     }
@@ -426,7 +426,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
         user: edit_req.user.clone(),
     };
     let needs = Needs::new(Some(&edit_req.background), edit_req.mask_region.as_deref().or(edit_req.mask.as_deref())).at(resolution);
-    if let Err(e) = check_size_is_sold(priced.as_ref(), needs) {
+    if let Err(e) = check_size_is_sold(priced.as_ref(), needs, edit_req.n) {
         let _ = release_lock(&app_id, &user_id, &db).await;
         return e.to_response();
     }
@@ -795,7 +795,8 @@ async fn image_provider(
 
 /// Refuses a picture larger than 1K where nothing prices it: from a tenant that charges by the model, or a tier whose
 /// models have no price for that size. Sold as asked for, it would be a small picture at a large one's price.
-fn check_size_is_sold(priced: Option<&Priced>, needs: Needs) -> std::result::Result<(), AppError> {
+fn check_size_is_sold(priced: Option<&Priced>, needs: Needs, n: u8) -> std::result::Result<(), AppError> {
+    needs.check_size(n)?;
     let is_sold = || priced.is_some_and(|priced| !needs.links(&priced.tier.chain).is_empty());
     if !needs.resolution.is_larger() || is_sold() {
         return Ok(());

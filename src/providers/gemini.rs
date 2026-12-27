@@ -1,7 +1,6 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use worker::{Env, Result, Fetch, Request as WorkerRequest, Method, Headers};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use crate::error::AppError;
 use crate::deployment::{DeploymentConfig, DeploymentMode};
 use super::route::Routing;
@@ -9,6 +8,7 @@ use crate::handlers::chat::Provider;
 use super::{ImageProvider, UnifiedImageRequest, UnifiedEditRequest, ProviderResponse, ImageBytes, CostEstimate, ProviderFeatures};
 use crate::models::ImageUsage;
 use crate::watch::{self, Watcher};
+use super::lifted::Lifted;
 use super::needs::{self, Needs, Resolution};
 
 const MAX_IMAGE_ATTEMPTS: usize = 3;
@@ -159,6 +159,12 @@ fn sent_ratio(aspect_ratio: Option<&str>, size: Option<&str>) -> Option<&'static
     needs::shape(aspect_ratio).map(|(name, _, _)| name).or_else(|| aspect_ratio_for(size))
 }
 
+/// Who watches the model at work, or nobody where there is nothing to see: several pictures are made one after another, and
+/// a larger one has to be read by `Lifted`, which takes an answer whole.
+fn watched(watcher: Option<&Watcher>, n: u8, resolution: Resolution) -> Option<&Watcher> {
+    watcher.filter(|_| n == 1 && !resolution.is_larger())
+}
+
 /// The prompt followed by every input photo, at most `MAX_EDIT_INPUTS`, in the order the client sent them.
 fn edit_parts(prompt: &str, images: &[String]) -> std::result::Result<Vec<GeminiPart>, AppError> {
     let mut parts = vec![GeminiPart::Text { text: prompt.to_string() }];
@@ -262,6 +268,7 @@ impl GeminiProvider {
         let headers = Headers::new();
         headers.set("x-goog-api-key", &self.api_key)?;
         headers.set("Content-Type", "application/json")?;
+        headers.set("Accept-Encoding", "identity")?;
         let route = self.routing.route(&Provider::Gemini, &format!("{}:{}", model, verb));
         route.apply(&headers)?;
 
@@ -274,19 +281,19 @@ impl GeminiProvider {
         Fetch::Request(request).send().await
     }
 
-    async fn call_gemini_api(&self, model: &str, request_body: &GeminiRequest) -> std::result::Result<GeminiResponse, ImageFailure> {
+    async fn call_gemini_api(&self, model: &str, request_body: &GeminiRequest) -> std::result::Result<(GeminiResponse, Lifted), ImageFailure> {
         let mut response = self.send(model, "generateContent", request_body).await
             .map_err(|e| ImageFailure::Unavailable { status: None, detail: format!("{:?}", e) })?;
 
         if let Some(failure) = failure_of(&mut response).await {
             return Err(failure);
         }
-        response.json().await
+        Lifted::read(response).await
             .map_err(|e| ImageFailure::Unavailable { status: None, detail: format!("Failed to parse Gemini response: {}", e) })
     }
 
     /// The same call as a stream, showing `watcher` what the model tries out on the way.
-    async fn call_watched(&self, model: &str, request_body: &GeminiRequest, watcher: &Watcher) -> std::result::Result<GeminiResponse, ImageFailure> {
+    async fn call_watched(&self, model: &str, request_body: &GeminiRequest, watcher: &Watcher) -> std::result::Result<(GeminiResponse, Lifted), ImageFailure> {
         let lost = |detail: String| ImageFailure::Unavailable { status: None, detail };
         let mut request_body = request_body.clone();
         if let Some(config) = request_body.generation_config.as_mut() {
@@ -312,7 +319,7 @@ impl GeminiProvider {
         })
         .await
         .map_err(lost)?;
-        Ok(whole)
+        Ok((whole, Lifted::default()))
     }
 
     /// Asks Nano Banana 3 for what only its interactions endpoint can do: a picture without a background, or a change
@@ -323,6 +330,7 @@ impl GeminiProvider {
         let headers = Headers::new();
         headers.set("x-goog-api-key", &self.api_key)?;
         headers.set("Content-Type", "application/json")?;
+        headers.set("Accept-Encoding", "identity")?;
         headers.set("Api-Revision", INTERACTIONS_REVISION)?;
         let mut init = worker::RequestInit::new();
         init.with_method(Method::Post)
@@ -336,9 +344,9 @@ impl GeminiProvider {
                 Ok(mut response) => match failure_of(&mut response).await {
                     Some(failure) => failure,
                     None => {
-                        let answer: InteractionAnswer = response.json().await
+                        let (answer, lifted) = Lifted::read::<InteractionAnswer>(response).await
                             .map_err(|e| AppError::InternalError(format!("{} (unreadable answer: {})", GEMINI_UNAVAILABLE, e)))?;
-                        let images = answer.images();
+                        let images = answer.images(&lifted);
                         if !images.is_empty() {
                             return Ok((images, model));
                         }
@@ -393,8 +401,8 @@ impl GeminiProvider {
                 None => self.call_gemini_api(model, request_body).await,
             };
             failure = match answer {
-                Ok(response) => {
-                    let images = Self::collect_images(&response);
+                Ok((response, lifted)) => {
+                    let images = Self::collect_images(&response, &lifted);
                     if !images.is_empty() {
                         return Ok(images);
                     }
@@ -413,13 +421,13 @@ impl GeminiProvider {
         Err(failure)
     }
 
-    fn collect_images(response: &GeminiResponse) -> Vec<ImageBytes> {
+    fn collect_images(response: &GeminiResponse, lifted: &Lifted) -> Vec<ImageBytes> {
         let mut images = Vec::new();
         for candidate in &response.candidates {
             let Some(content) = &candidate.content else { continue };
             for part in &content.parts {
                 if let GeminiPart::Image { inline_data, thought: false } = part {
-                    if let Ok(data) = BASE64.decode(&inline_data.data) {
+                    if let Some(data) = lifted.bytes(&inline_data.data) {
                         let format = match inline_data.mime_type.as_str() {
                             "image/jpeg" => "jpeg",
                             _ => "png",
@@ -536,13 +544,13 @@ struct InteractionContent {
 }
 
 impl InteractionAnswer {
-    fn images(&self) -> Vec<ImageBytes> {
+    fn images(&self, lifted: &Lifted) -> Vec<ImageBytes> {
         self.steps
             .iter()
             .filter(|step| step.kind == "model_output")
             .flat_map(|step| &step.content)
             .filter(|content| content.kind == "image")
-            .filter_map(|content| BASE64.decode(content.data.as_deref()?).ok())
+            .filter_map(|content| lifted.bytes(content.data.as_deref()?))
             .map(|data| ImageBytes { format: super::workers_ai::format_of(&data).to_string(), data })
             .collect()
     }
@@ -563,7 +571,7 @@ impl ImageProvider for GeminiProvider {
                 self.interact(&Interaction { prompt: &request.prompt, images: &[], region: None, is_cutout: true, aspect_ratio, resolution: request.resolution }).await?
             } else {
                 let parts = vec![GeminiPart::Text { text: request.prompt.clone() }];
-                self.generate_images(parts, aspect_ratio, request.resolution, watcher.filter(|_| n == 1)).await?
+                self.generate_images(parts, aspect_ratio, request.resolution, watched(watcher, n, request.resolution)).await?
             };
             served_by = Some(model.to_string());
             for image in images {
@@ -609,7 +617,7 @@ impl ImageProvider for GeminiProvider {
             let (images, model) = if (is_cutout || region.is_some()) && self.model == GeminiImageModel::NanoBanana3 {
                 self.interact(&Interaction { prompt: &request.prompt, images: &request.image, region, is_cutout, aspect_ratio, resolution: request.resolution }).await?
             } else {
-                self.generate_images(parts.clone(), aspect_ratio, request.resolution, watcher.filter(|_| n == 1)).await?
+                self.generate_images(parts.clone(), aspect_ratio, request.resolution, watched(watcher, n, request.resolution)).await?
             };
             served_by = Some(model.to_string());
             for image in images {
@@ -784,9 +792,9 @@ mod tests {
                 {"inlineData":{"mimeType":"image/jpeg","data":"BBBB"}}]}}]}"#,
         )
         .unwrap();
-        assert_eq!(GeminiProvider::collect_images(&answer).len(), 1);
+        assert_eq!(GeminiProvider::collect_images(&answer, &Lifted::default()).len(), 1);
         assert_eq!(take_thoughts(&mut answer), ["AAAA"]);
-        assert_eq!(GeminiProvider::collect_images(&answer).len(), 1);
+        assert_eq!(GeminiProvider::collect_images(&answer, &Lifted::default()).len(), 1);
         assert!(take_thoughts(&mut answer).is_empty());
     }
 
@@ -815,7 +823,7 @@ mod tests {
                 {"type":"model_output","content":[{"type":"text","text":"Here"},{"type":"image","data":"iVBORw0KGgo="}]}]}"#,
         )
         .unwrap();
-        let images = answer.images();
+        let images = answer.images(&Lifted::default());
         assert_eq!((images.len(), images[0].format.as_str()), (1, "png"));
     }
 
