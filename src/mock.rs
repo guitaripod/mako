@@ -53,6 +53,23 @@ pub fn alias_reply(cfg: &AliasConfig, turns: &[Turn]) -> std::result::Result<Rep
 
 pub struct MockImageProvider;
 
+/// As many one-pixel pictures as were asked for.
+fn pictures(asked: Option<u8>) -> ProviderResponse {
+    let count = asked.unwrap_or(1) as usize;
+    let data = BASE64.decode(ONE_PIXEL_PNG).unwrap_or_default();
+    ProviderResponse {
+        images: (0..count).map(|_| ImageBytes { data: data.clone(), format: "png".to_string() }).collect(),
+        usage: Some(ImageUsage {
+            total_tokens: 10,
+            input_tokens: 5,
+            output_tokens: 5,
+            input_tokens_details: InputTokenDetails { text_tokens: 5, image_tokens: 0 },
+        }),
+        revised_prompts: (0..count).map(|_| None).collect(),
+        served_by: Some("mock".to_string()),
+    }
+}
+
 #[async_trait(?Send)]
 impl ImageProvider for MockImageProvider {
     async fn generate_image(&self, request: &UnifiedImageRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
@@ -62,23 +79,11 @@ impl ImageProvider for MockImageProvider {
         if let Some(watcher) = watcher {
             watcher.sketch(ONE_PIXEL_PNG, 0);
         }
-        let count = request.n.unwrap_or(1) as usize;
-        let data = BASE64.decode(ONE_PIXEL_PNG).unwrap_or_default();
-        Ok(ProviderResponse {
-            images: (0..count).map(|_| ImageBytes { data: data.clone(), format: "png".to_string() }).collect(),
-            usage: Some(ImageUsage {
-                total_tokens: 10,
-                input_tokens: 5,
-                output_tokens: 5,
-                input_tokens_details: InputTokenDetails { text_tokens: 5, image_tokens: 0 },
-            }),
-            revised_prompts: (0..count).map(|_| None).collect(),
-            served_by: Some("mock".to_string()),
-        })
+        Ok(pictures(request.n))
     }
 
-    async fn edit_image(&self, _request: &UnifiedEditRequest, _watcher: Option<&Watcher>) -> Result<ProviderResponse> {
-        Err(AppError::BadRequest("The mock provider does not edit images".to_string()).into())
+    async fn edit_image(&self, request: &UnifiedEditRequest, _watcher: Option<&Watcher>) -> Result<ProviderResponse> {
+        Ok(pictures(request.n))
     }
 
     fn estimate_cost(&self, request: &UnifiedImageRequest) -> CostEstimate {
@@ -101,7 +106,7 @@ impl ImageProvider for MockImageProvider {
             supports_quality: false,
             supports_background: false,
             supports_moderation: false,
-            supports_edit: false,
+            supports_edit: true,
             supports_multiple_outputs: true,
             max_outputs: 2,
         }

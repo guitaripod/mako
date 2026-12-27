@@ -31,8 +31,9 @@ pub async fn list(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     }
 }
 
-/// Whether the client says what a larger picture costs before it asks for one (`?sizes=1`). PixiePocket before 1.13 counts
-/// a tier's price and the number of pictures only, so to it a 4K picture would look like one edit and take four.
+/// Whether the client says what a larger picture costs before it asks for one (`?sizes=1`). A PixiePocket
+/// from before D84 (1.13.0 and older) counts a tier's price and the number of pictures only, so to it a 4K picture would
+/// look like one edit and take four.
 fn quotes_sizes(req: &Request) -> bool {
     req.url().is_ok_and(|url| url.query_pairs().any(|(name, value)| name == "sizes" && value == "1"))
 }
@@ -55,13 +56,15 @@ fn described(tier: &Tier, quotes_sizes: bool) -> Value {
     let is_max = tier.name == edits::MAX;
     let can = |needs: Needs| !needs.links(&tier.chain).is_empty();
     let mut controls = vec![shape()];
-    let has_sizes = quotes_sizes && can(Needs::default().at(Resolution::FourK));
-    if has_sizes {
+    if quotes_sizes && can(Needs::default().at(Resolution::FourK)) {
         controls.push(resolution());
     }
-    controls.push(count(has_sizes));
+    controls.push(count());
     if can(Needs { cutout: true, ..Needs::default() }) {
-        controls.push(background(has_sizes));
+        controls.push(json!({
+            "id": "background", "kind": "choice", "standard": "auto",
+            "options": [{ "value": "auto" }, { "value": "transparent" }],
+        }));
     }
     if can(Needs { region: true, ..Needs::default() }) {
         controls.push(json!({ "id": "region", "kind": "region", "wire": "mask", "standard": false, "needs_reference": true }));
@@ -84,7 +87,8 @@ fn shape() -> Value {
     json!({ "id": "shape", "kind": "choice", "wire": "aspect_ratio", "standard": "auto", "main": true, "options": options })
 }
 
-/// The sizes, each with how many times the tier's price it costs. 4K rules out what `Needs::check_size` refuses with it.
+/// The sizes, each with how many times the tier's price it costs. 4K rules out what `Needs::check_size` refuses with it,
+/// and nothing rules out 4K, so it can always be chosen and what it cannot be had with steps back.
 fn resolution() -> Value {
     let options = Resolution::ALL.map(|size| {
         let mut option = json!({ "value": size.name(), "price": size.times() });
@@ -93,27 +97,11 @@ fn resolution() -> Value {
         }
         option
     });
-    json!({ "id": "resolution", "kind": "choice", "standard": Resolution::OneK.name(), "options": options })
+    json!({ "id": "resolution", "kind": "choice", "main": true, "standard": Resolution::OneK.name(), "options": options })
 }
 
-/// An option that 4K cannot be had with, so choosing it settles on 2K, the largest that is left.
-fn without_4k(mut option: Value, has_sizes: bool) -> Value {
-    if has_sizes {
-        option["narrows"] = json!({ "resolution": [Resolution::TwoK.name(), Resolution::OneK.name()] });
-    }
-    option
-}
-
-fn background(has_sizes: bool) -> Value {
-    let cutout = without_4k(json!({ "value": "transparent" }), has_sizes);
-    json!({ "id": "background", "kind": "choice", "standard": "auto", "options": [{ "value": "auto" }, cutout] })
-}
-
-fn count(has_sizes: bool) -> Value {
-    let options: Vec<Value> = (1..=MOST_AT_ONCE)
-        .map(|n| json!({ "value": n, "price": n }))
-        .map(|option| if option["value"] == 1 { option } else { without_4k(option, has_sizes) })
-        .collect();
+fn count() -> Value {
+    let options: Vec<Value> = (1..=MOST_AT_ONCE).map(|n| json!({ "value": n, "price": n })).collect();
     json!({ "id": "count", "kind": "choice", "wire": "n", "standard": 1, "options": options })
 }
 
@@ -152,12 +140,8 @@ mod tests {
     #[test]
     fn what_is_refused_with_4k_is_not_open_beside_it() {
         assert_eq!(resolution()["options"][2]["narrows"], json!({ "count": [1], "background": ["auto"] }));
-        for (option, place) in [(count(true), 1), (count(true), 3), (background(true), 1)] {
-            assert_eq!(option["options"][place]["narrows"], json!({ "resolution": ["2K", "1K"] }));
-        }
-        assert!(count(true)["options"][0].get("narrows").is_none());
-        assert!(count(false)["options"][3].get("narrows").is_none());
-        assert!(background(false)["options"][1].get("narrows").is_none());
+        assert!(resolution()["options"][1].get("narrows").is_none());
+        assert!(Needs::default().at(Resolution::FourK).check_size(1).is_ok());
     }
 
     #[test]

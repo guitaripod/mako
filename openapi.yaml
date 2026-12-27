@@ -1037,6 +1037,13 @@ paths:
         `MediaCatalog` reads. A control is listed only when a model behind the tier does it. An
         app that does not sell tiers gets an empty list. May be cached for an hour.
       tags: [Images]
+      parameters:
+        - in: query
+          name: sizes
+          schema: { type: string, enum: ["1"] }
+          description: |
+            Sent by a client that says what a larger picture costs before it asks for one. Without it the
+            `resolution` control is left out.
       responses:
         '200':
           description: The tiers, cheapest first
@@ -1080,6 +1087,10 @@ paths:
                                     value: { description: What to send }
                                     price: { type: number, description: How many times the tier's price it costs }
                                     ratio: { type: number, description: Height over width }
+                                    narrows:
+                                      type: object
+                                      description: What other controls may still be beside it, by control, best first
+                                      additionalProperties: { type: array, items: {} }
         '401':
           $ref: '#/components/responses/Unauthorized'
 
@@ -2165,6 +2176,14 @@ components:
           type: string
           enum: ["auto", "1:1", "4:5", "3:4", "2:3", "9:16", "5:4", "4:3", "3:2", "16:9"]
           description: The shape to make, whatever model answers. It wins over `size`; any other value is 400.
+        resolution:
+          type: string
+          enum: ["1K", "2K", "4K"]
+          default: "1K"
+          description: |
+            How large. A 2K image costs its tier's price twice and a 4K one four times, and the free edits of a new
+            account do not pay for either. 400 where it is not sold (a tier without such a model, an app that prices
+            by the model) or would not come out: with a painted region, 4K with `n` above 1, and 4K without a background.
         background:
           type: string
           enum: ["auto", "transparent", "white", "black"]

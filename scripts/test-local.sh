@@ -636,6 +636,34 @@ check "a shape no model makes is refused" 400 "$STATUS"
 call GET /v1/images/models key_pixie "" pixie
 check "the tiers are described for clients that draw their controls from it" "standard max" "$(python3 -I -c 'import json,sys; print(" ".join(m["id"] for m in json.load(open(sys.argv[1]))["models"]))' "$BODY")"
 check "every tier has a shape" yes "$(python3 -I -c 'import json,sys; print("yes" if all(any(c["id"] == "shape" for c in m["controls"]) for m in json.load(open(sys.argv[1]))["models"]) else "no")' "$BODY")"
+sizes_of() { python3 -I -c 'import json,sys; print(" ".join(m["id"] + ":" + ",".join("%s=%s" % (o["value"], o["price"]) for c in m["controls"] if c["id"] == "resolution" for o in c["options"]) for m in json.load(open(sys.argv[1]))["models"]))' "$BODY"; }
+check "a client that does not say it quotes sizes is not offered them" "standard: max:" "$(sizes_of)"
+call GET "/v1/images/models?sizes=1" key_pixie "" pixie
+check "one that does gets them with what each costs, on the tier whose models have them" "standard:1K=1,2K=2,4K=4 max:" "$(sizes_of)"
+sql_value "UPDATE edit_allowances SET used = 0 WHERE app_id = 'pixie' AND user_id = 'u-pixie' AND bucket = 'runway'" >/dev/null
+call POST /v1/images/generations key_pixie '{"prompt":"a harbour in 2K","resolution":"2K","n":1}' pixie
+check "a 2K picture is made" 200 "$STATUS"
+check "for two edits" 16 "$(balance_of key_pixie pixie)"
+check "none of them free ones" 0 "$(sql_value "SELECT used FROM edit_allowances WHERE app_id = 'pixie' AND user_id = 'u-pixie' AND bucket = 'runway'")"
+check "and is kept as one" 2K "$(sql_value "SELECT size FROM stored_images WHERE app_id = 'pixie' AND prompt = 'a harbour in 2K'")"
+sql_value "UPDATE user_credits SET balance = 83 WHERE app_id = 'pixie' AND user_id = 'u-pixie'" >/dev/null
+call POST /v1/images/generations key_pixie '{"prompt":"x","resolution":"4K","n":1}' pixie
+check "a 4K picture is not made for less than four edits" 402 "$STATUS"
+sql_value "UPDATE user_credits SET balance = 84 WHERE app_id = 'pixie' AND user_id = 'u-pixie'" >/dev/null
+call POST /v1/images/edits key_pixie '{"image":["data:image/png;base64,iVBORw0KGgo="],"prompt":"x","resolution":"4K","n":1}' pixie
+check "and is for four" "200 0" "$STATUS $(balance_of key_pixie pixie)"
+sql_value "UPDATE user_credits SET balance = 58 WHERE app_id = 'pixie' AND user_id = 'u-pixie'" >/dev/null
+for refused in '"resolution":"3K"' '"resolution":"2K","model":"max"' '"resolution":"4K","n":2' '"resolution":"4K","background":"transparent"'; do
+  call POST /v1/images/generations key_pixie "{\"prompt\":\"x\",$refused}" pixie
+  check "a size that is not sold or would not come out is refused: $refused" 400 "$STATUS"
+done
+call POST /v1/images/edits key_pixie '{"image":["data:image/png;base64,iVBORw0KGgo="],"mask_region":"data:image/png;base64,iVBORw0KGgo=","prompt":"x","resolution":"2K","n":1}' pixie
+check "and so is a painted region" 400 "$STATUS"
+check "because it keeps the size of its photo" yes "$(json_get error/message | grep -q 'size of its photo' && echo yes || echo no)"
+call POST /v1/images/generations key_free '{"prompt":"x","resolution":"2K","n":1}'
+check "an app that prices by the model sells no sizes" 400 "$STATUS"
+check "a refusal costs nothing and leaves no lock" "58 0" "$(balance_of key_pixie pixie) $(sql_value "SELECT COUNT(*) FROM user_locks WHERE user_id = 'u-pixie'")"
+sql_value "UPDATE edit_allowances SET used = 5 WHERE app_id = 'pixie' AND user_id = 'u-pixie' AND bucket = 'runway'" >/dev/null
 call GET /v1/images/models key_free
 check "an app that prices by the model has no tiers to describe" "[]" "$(json_get models)"
 call GET /v1/images/models key_nobody "" pixie
