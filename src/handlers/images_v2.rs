@@ -118,6 +118,7 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
 
     if cost_estimate.credits > 0 {
         if let Err(e) = Ledgers::new(&env, &db).check_and_reserve_credits(&auth.account, cost_estimate.credits).await {
+            release_claim(&db, &auth, funding.as_ref()).await;
             let _ = release_lock(&app_id, &user_id, &db).await;
             return credit_check_failure_response(e, &env, &db, &auth.account, "image.generate").await;
         }
@@ -238,8 +239,8 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
     } else if let Some(priced) = &priced {
         edits::note_success(&db, &auth, &priced.pricing, Utc::now()).await;
     }
-    if images_stored > 0 && cost_estimate.credits > 0 {
-        let actual_credits_to_charge = (cost_estimate.credits * images_stored) / generation_req.n as u32;
+    let actual_credits_to_charge = settle(&db, &auth, funding.as_ref().zip(priced.as_ref()), cost_estimate.credits, images_stored, generation_req.n as u32).await;
+    if actual_credits_to_charge > 0 {
         let description = charge_description("Generated", images_stored, &served_model, priced.as_ref());
         
         if let Err(e) = Ledgers::new(&env, &db).deduct_credits_keyed(
@@ -433,6 +434,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
 
     if cost_estimate.credits > 0 {
         if let Err(e) = Ledgers::new(&env, &db).check_and_reserve_credits(&auth.account, cost_estimate.credits).await {
+            release_claim(&db, &auth, funding.as_ref()).await;
             let _ = release_lock(&app_id, &user_id, &db).await;
             return credit_check_failure_response(e, &env, &db, &auth.account, "image.edit").await;
         }
@@ -553,8 +555,8 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
     } else if let Some(priced) = &priced {
         edits::note_success(&db, &auth, &priced.pricing, Utc::now()).await;
     }
-    if images_stored > 0 && cost_estimate.credits > 0 {
-        let actual_credits_to_charge = (cost_estimate.credits * images_stored) / edit_req.n as u32;
+    let actual_credits_to_charge = settle(&db, &auth, funding.as_ref().zip(priced.as_ref()), cost_estimate.credits, images_stored, edit_req.n as u32).await;
+    if actual_credits_to_charge > 0 {
         let description = charge_description("Edited", images_stored, &served_model, priced.as_ref());
         
         if let Err(e) = Ledgers::new(&env, &db).deduct_credits_keyed(
@@ -781,6 +783,29 @@ async fn release_claim(db: &D1Database, auth: &auth::AuthedUser, funding: Option
     if let Some(claim) = funding.and_then(Funding::claim) {
         edits::release(db, auth, claim).await;
     }
+}
+
+/// The credits `kept` of `asked` images cost, with the allowance edits none of them used given back. Nothing kept costs
+/// nothing here: the whole claim was released before.
+async fn settle(
+    db: &D1Database,
+    auth: &auth::AuthedUser,
+    funded: Option<(&Funding, &Priced)>,
+    estimate: u32,
+    kept: u32,
+    asked: u32,
+) -> u32 {
+    if kept == 0 {
+        return 0;
+    }
+    let Some((funding, priced)) = funded else {
+        return estimate * kept / asked;
+    };
+    let settlement = funding.settle(kept, asked, priced.pricing.credits_per_edit);
+    if let Some(unused) = &settlement.unused {
+        edits::release(db, auth, unused).await;
+    }
+    settlement.credits
 }
 
 /// The model that made the images, or the requested one when the provider did not say.

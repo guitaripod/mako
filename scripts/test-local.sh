@@ -594,6 +594,17 @@ check "a paid edit costs credits_per_edit" 79 "$(balance_of key_pixie pixie)"
 check "usage rows name the model that served" 1 "$(sql_value "SELECT CASE WHEN COUNT(*) >= 6 THEN 1 ELSE 0 END FROM usage_records WHERE app_id = 'pixie' AND model = 'mock'")"
 check "the paid edit's ledger line names the tier" 1 "$(sql_value "SELECT COUNT(*) FROM credit_transactions WHERE user_id = 'u-pixie' AND type = 'spend' AND description = 'Generated 1 image(s), standard'")"
 
+sql_value "UPDATE edit_allowances SET used = 4 WHERE app_id = 'pixie' AND user_id = 'u-pixie' AND bucket = 'runway'" >/dev/null
+call POST /v1/images/generations key_pixie '{"prompt":"more than both hold","n":6}' pixie
+check "a request the last free edit and the balance cannot cover together is refused" 402 "$STATUS"
+check "and gives the free edit back" 4 "$(sql_value "SELECT used FROM edit_allowances WHERE app_id = 'pixie' AND user_id = 'u-pixie' AND bucket = 'runway'")"
+call POST /v1/images/generations key_pixie '{"prompt":"one free, one paid","n":2}' pixie
+check "the last free edit and the balance pay together" 200 "$STATUS"
+SPLIT_KEPT="$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["data"]))' "$BODY")"
+check "and credits pay only what the free edit does not" "$((79 - 21 * (SPLIT_KEPT - 1)))" "$(balance_of key_pixie pixie)"
+sql_value "UPDATE user_credits SET balance = 79 WHERE app_id = 'pixie' AND user_id = 'u-pixie'" >/dev/null
+sql_value "UPDATE edit_allowances SET used = 5 WHERE app_id = 'pixie' AND user_id = 'u-pixie' AND bucket = 'runway'" >/dev/null
+
 echo "== image work that is watched"
 watch() {
   local path="$1" body="$2"

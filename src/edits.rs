@@ -2,7 +2,8 @@
 //! 035). A tenant opts in with `apps.credits_per_edit`; its `image_tiers` rows name what a tier costs in edits and
 //! which models serve it, in order. An edit is paid from the first source that covers it: a premium subscriber's
 //! weekly allowance, then for a standard edit the daily edits of a person's first `runway_days` (the runway, which
-//! starts at their first successful edit), then credits at `credits_per_edit` each. Allowance edits are claimed
+//! starts at their first successful edit), then credits at `credits_per_edit` each. When an allowance covers only part
+//! of a request, credits pay the rest, so every edit a person is shown can be spent. Allowance edits are claimed
 //! before the provider call and given back when it fails, so a failure never costs anything.
 
 use chrono::{DateTime, Duration, Utc};
@@ -68,21 +69,47 @@ pub struct Claim {
 pub enum Funding {
     Allowance(Claim),
     Credits(u32),
+    /// The allowance's last edits and the credits for the rest.
+    Split(Claim, u32),
+}
+
+/// What a finished request costs once it is known how many of its images were kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settlement {
+    pub credits: u32,
+    /// Claimed edits no kept image used, to be given back.
+    pub unused: Option<Claim>,
 }
 
 impl Funding {
     pub fn credits(&self) -> u32 {
         match self {
             Funding::Allowance(_) => 0,
-            Funding::Credits(credits) => *credits,
+            Funding::Credits(credits) | Funding::Split(_, credits) => *credits,
         }
     }
 
     pub fn claim(&self) -> Option<&Claim> {
         match self {
-            Funding::Allowance(claim) => Some(claim),
+            Funding::Allowance(claim) | Funding::Split(claim, _) => Some(claim),
             Funding::Credits(_) => None,
         }
+    }
+
+    /// What `kept` of `asked` images cost: the allowance pays first, credits pay what it does not cover, and claimed
+    /// edits that no kept image used go back.
+    pub fn settle(&self, kept: u32, asked: u32, credits_per_edit: u32) -> Settlement {
+        let asked = asked.max(1);
+        let kept = kept.min(asked);
+        let claimed = self.claim().map_or(0, |claim| claim.edits);
+        let edits = claimed + self.credits() / credits_per_edit.max(1);
+        let used = edits * kept / asked;
+        let from_claim = used.min(claimed);
+        let unused = self
+            .claim()
+            .filter(|_| claimed > from_claim)
+            .map(|claim| Claim { edits: claimed - from_claim, ..claim.clone() });
+        Settlement { credits: (used - from_claim) * credits_per_edit, unused }
     }
 }
 
@@ -201,7 +228,8 @@ pub async fn load_tier(db: &D1Database, app_id: &str, model: &str) -> Result<Tie
 }
 
 /// The models a request is served by: a runway-funded one gets the tier's free chain, because a demo shows the app
-/// rather than the quality a credit buys. Everything else gets the tier's own chain.
+/// rather than the quality a credit buys. Everything else, a request credits pay part of included, gets the tier's own
+/// chain.
 pub fn chain_for<'a>(tier: &'a Tier, funding: Option<&Funding>) -> &'a [ChainLink] {
     match funding {
         Some(Funding::Allowance(claim)) if claim.bucket == Bucket::Runway && !tier.free_chain.is_empty() => &tier.free_chain,
@@ -223,17 +251,33 @@ pub async fn plan_funding(
     let premium = pricing.premium_weekly_edits > 0 && crate::handlers::credits::is_premium_user(env, db, auth).await;
     if premium {
         let week = week_key(week_start(now));
-        if try_claim(db, auth, Bucket::Premium, &week, edits, pricing.premium_weekly_edits).await {
-            return Funding::Allowance(Claim { bucket: Bucket::Premium, period: week, edits });
-        }
+        return claim_or_pay(db, auth, pricing, Bucket::Premium, week, edits, pricing.premium_weekly_edits).await;
     } else if tier.name == STANDARD && pricing.has_runway() {
         let started = runway_start(db, auth).await;
         if runway_phase(started, now, pricing.runway_days).is_open() {
-            let day = day_key(now);
-            if try_claim(db, auth, Bucket::Runway, &day, edits, pricing.runway_daily_edits).await {
-                return Funding::Allowance(Claim { bucket: Bucket::Runway, period: day, edits });
-            }
+            return claim_or_pay(db, auth, pricing, Bucket::Runway, day_key(now), edits, pricing.runway_daily_edits).await;
         }
+    }
+    Funding::Credits(edits * pricing.credits_per_edit)
+}
+
+/// Takes `edits` from a bucket, or what it has left with credits for the rest, or credits for all of them when it has
+/// nothing left or another request took its last edits meanwhile.
+async fn claim_or_pay(
+    db: &D1Database,
+    auth: &AuthedUser,
+    pricing: &EditPricing,
+    bucket: Bucket,
+    period: String,
+    edits: u32,
+    limit: u32,
+) -> Funding {
+    if try_claim(db, auth, bucket, &period, edits, limit).await {
+        return Funding::Allowance(Claim { bucket, period, edits });
+    }
+    let left = limit.saturating_sub(used(db, auth, bucket, &period).await);
+    if left < edits && try_claim(db, auth, bucket, &period, left, limit).await {
+        return Funding::Split(Claim { bucket, period, edits: left }, (edits - left) * pricing.credits_per_edit);
     }
     Funding::Credits(edits * pricing.credits_per_edit)
 }
@@ -489,6 +533,7 @@ mod tests {
         assert_eq!(chain_for(&tier, Some(&Funding::Allowance(runway_claim()))), &tier.free_chain[..]);
         assert_eq!(chain_for(&tier, Some(&Funding::Allowance(premium))), &tier.chain[..]);
         assert_eq!(chain_for(&tier, Some(&Funding::Credits(21))), &tier.chain[..]);
+        assert_eq!(chain_for(&tier, Some(&Funding::Split(runway_claim(), 21))), &tier.chain[..]);
         assert_eq!(chain_for(&tier, None), &tier.chain[..]);
     }
 
@@ -541,5 +586,37 @@ mod tests {
         assert_eq!(Funding::Allowance(claim.clone()).claim(), Some(&claim));
         assert_eq!(Funding::Credits(105).credits(), 105);
         assert_eq!(Funding::Credits(105).claim(), None);
+    }
+
+    #[test]
+    fn a_split_takes_the_allowance_first_and_charges_credits_for_the_rest() {
+        let claim = Claim { bucket: Bucket::Premium, period: "2026-12-21".into(), edits: 3 };
+        let split = Funding::Split(claim.clone(), 42);
+        assert_eq!((split.credits(), split.claim()), (42, Some(&claim)));
+        assert_eq!(split.settle(1, 1, 21), Settlement { credits: 42, unused: None });
+        assert_eq!(split.settle(4, 5, 21), Settlement { credits: 21, unused: None });
+        assert_eq!(split.settle(2, 5, 21), Settlement { credits: 0, unused: Some(Claim { edits: 1, ..claim.clone() }) });
+        assert_eq!(split.settle(0, 5, 21), Settlement { credits: 0, unused: Some(claim) });
+    }
+
+    #[test]
+    fn settling_never_charges_more_than_was_planned_and_never_loses_an_edit() {
+        for claimed in 0..=20u32 {
+            for paid in 0..=20u32 {
+                for asked in 1..=4u32 {
+                    if (claimed + paid) % asked != 0 || claimed + paid == 0 {
+                        continue;
+                    }
+                    let claim = Claim { bucket: Bucket::Premium, period: "w".into(), edits: claimed };
+                    let funding = if claimed == 0 { Funding::Credits(paid * 21) } else { Funding::Split(claim, paid * 21) };
+                    for kept in 0..=asked {
+                        let settled = funding.settle(kept, asked, 21);
+                        let back = settled.unused.as_ref().map_or(0, |c| c.edits);
+                        assert!(settled.credits <= paid * 21);
+                        assert_eq!(claimed - back + settled.credits / 21, (claimed + paid) / asked * kept);
+                    }
+                }
+            }
+        }
     }
 }
