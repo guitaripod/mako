@@ -55,11 +55,11 @@ async fn tiers(db: &D1Database, app_id: &str) -> std::result::Result<Vec<Tier>, 
 fn described(tier: &Tier, quotes_sizes: bool) -> Value {
     let is_max = tier.name == edits::MAX;
     let can = |needs: Needs| !needs.links(&tier.chain).is_empty();
-    let mut controls = vec![shape()];
+    let mut controls = Vec::new();
     if quotes_sizes && can(Needs::default().at(Resolution::FourK)) {
         controls.push(resolution());
     }
-    controls.push(count());
+    controls.extend([shape(), count()]);
     if can(Needs { cutout: true, ..Needs::default() }) {
         controls.push(json!({
             "id": "background", "kind": "choice", "standard": "auto",
@@ -130,7 +130,7 @@ mod tests {
     #[test]
     fn sizes_are_offered_only_to_who_says_what_they_cost_and_only_where_a_model_has_them() {
         let standard = r#"["gemini-nano-banana-3","gemini-nano-banana-2.1","gpt-image-2:medium"]"#;
-        assert_eq!(controls_for("standard", standard, true), ["shape", "resolution", "count", "background", "region"]);
+        assert_eq!(controls_for("standard", standard, true), ["resolution", "shape", "count", "background", "region"]);
         assert!(!controls_for("standard", standard, false).contains(&"resolution".to_string()));
         assert!(!controls_for("max", r#"["gpt-image-2.6-sunburst:high","gemini-3-pro-image"]"#, true).contains(&"resolution".to_string()));
         let prices: Vec<i64> = resolution()["options"].as_array().unwrap().iter().map(|o| o["price"].as_i64().unwrap()).collect();
