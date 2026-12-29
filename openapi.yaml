@@ -1027,6 +1027,110 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  # Cloud pictures, for an app whose pictures are guarded
+  /v1/pictures/consent:
+    post:
+      operationId: agreeToCloudPictures
+      summary: Agree to what the app says about cloud pictures
+      description: |
+        An app whose pictures are guarded sends nothing to a model before the person has agreed to the version of the
+        text the balance names in `pictures.consent_asked`.
+      tags: [Images]
+      parameters:
+        - $ref: '#/components/parameters/AppId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version: { type: integer, example: 1 }
+      responses:
+        '200':
+          description: The version agreed to
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [consent]
+                properties:
+                  consent: { type: integer }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      operationId: takeBackCloudPictureConsent
+      summary: Take the consent back
+      tags: [Images]
+      parameters:
+        - $ref: '#/components/parameters/AppId'
+      responses:
+        '200':
+          description: The consent is 0 again
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/pictures/{key}:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - in: path
+        name: key
+        required: true
+        schema: { type: string }
+        description: The `Idempotency-Key` the picture was asked for under
+    get:
+      operationId: collectPicture
+      summary: Collect a picture by the name it was asked for under
+      description: |
+        For an app that was closed while it was painted. 409 `still_painting` with `Retry-After` while it is worked on,
+        410 `picture_gone` when it was made and is no longer kept, and 404 when nothing was made, so it can be asked for
+        again.
+      tags: [Images]
+      responses:
+        '200':
+          description: The same answer the request itself had
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [created, data, picture]
+                properties:
+                  created: { type: integer }
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        url: { type: string, format: uri }
+                  picture:
+                    type: object
+                    required: [key, counted, model, maker, resolution, kept_until]
+                    properties:
+                      key: { type: string }
+                      counted: { type: integer, description: How many pictures of the balance it counted as }
+                      model: { type: string }
+                      maker: { type: string, example: Google }
+                      resolution: { type: string, enum: [1K, 2K, 4K] }
+                      kept_until: { type: string, format: date-time }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      operationId: forgetPicture
+      summary: Say that the app has the picture, so that the copy here is deleted
+      tags: [Images]
+      responses:
+        '200':
+          description: How many files were deleted, 0 when there were none
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   # Gallery Endpoints
   /v1/images/models:
     get:
@@ -2388,6 +2492,36 @@ components:
           type: string
           format: date-time
           example: "2024-01-25T15:30:00Z"
+        pictures:
+          type: object
+          description: |
+            What somebody has and may do in an app whose pictures are guarded. Absent for every other app, and when it
+            cannot be told just now.
+          required: [open, balance, plan, free, welcome, consent, consent_asked, closed, full_until, packs]
+          properties:
+            open: { type: boolean, description: Whether anything is painted at all }
+            balance: { type: integer, description: Pictures bought or given }
+            plan:
+              type: object
+              nullable: true
+              description: A subscription's own, spent before the balance
+              properties:
+                left: { type: integer }
+                cap: { type: integer, description: The most that are kept }
+                monthly: { type: integer }
+                next_at: { type: string, format: date-time, nullable: true }
+            free: { type: integer, description: How many somebody new gets once }
+            welcome: { type: string, enum: [given, none, open] }
+            consent: { type: integer, description: The version agreed to, 0 for none }
+            consent_asked: { type: integer }
+            closed:
+              type: object
+              nullable: true
+              properties:
+                reason: { type: string }
+                until: { type: string, format: date-time, nullable: true, description: Null until it is looked at }
+            full_until: { type: string, format: date-time, nullable: true }
+            packs: { type: boolean, description: Whether packs are still sold to this person }
 
     TransactionList:
       type: object
