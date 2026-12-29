@@ -15,7 +15,7 @@ enabled = true
 # Use --env="" for production or --env="development" for development deployment
 
 [build]
-command = "cargo install -q worker-build@0.1.14 && ~/.cargo/bin/worker-build --release --no-opt"
+command = "cargo install -q worker-build@0.1.14 && ~/.cargo/bin/worker-build --release --no-opt && node scripts/revive.mjs"
 
 [vars]
 # Deployment configuration
