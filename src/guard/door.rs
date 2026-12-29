@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use worker::{D1Database, Env, Request, Response, Result, RouteContext};
 
+use super::bank::Source;
 use super::ceilings;
 use super::flow::{self, Clock, Hands, Order, Shop};
 use super::jobs::{self, Ask, Job, Kind, State};
@@ -40,7 +41,8 @@ const LONGEST_KEY: usize = 80;
 /// What a request may weigh beside its pictures.
 const REST_OF_BODY: u64 = 200_000;
 
-/// The most one picture may cost me: the dearest model that makes it at that size, and what an attached picture adds.
+/// The most one picture may cost me: the dearest model that makes it at that size, and what an attached picture adds. A
+/// Max picture of words alone cost 4.6 cents on 2026-12-29 and 13.4 from the model behind it; six attached ones come on top.
 fn most_micro_usd(is_max: bool, resolution: Resolution) -> i64 {
     match resolution {
         _ if is_max => 300_000,
@@ -328,7 +330,7 @@ struct Answer {
 #[derive(Debug, Serialize)]
 struct Facts {
     key: String,
-    /// How many pictures of the balance it counted as.
+    /// How many pictures of the balance it counted as: none for the one free Max picture.
     counted: i64,
     model: String,
     maker: &'static str,
@@ -354,7 +356,7 @@ fn painted(env: &Env, tenant: &Tenant, job: &Job) -> Answer {
         data: data.collect(),
         picture: Facts {
             key: job.key.clone(),
-            counted: job.units,
+            counted: if job.bank == Some(Source::Taste) { 0 } else { job.units },
             maker: maker_of(&served_by),
             model: served_by,
             resolution: job.resolution.clone(),

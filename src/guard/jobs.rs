@@ -92,6 +92,11 @@ impl Ask<'_> {
     pub fn units(&self) -> i64 {
         i64::from(self.images) * i64::from(self.resolution.times()) * i64::from(self.weight)
     }
+
+    /// The size as an app names it. The Max tier has the one, and it is the only one a picture of 1K counts for more in.
+    fn size(&self) -> &'static str {
+        if self.weight > 1 { MAX_SIZE } else { self.resolution.name() }
+    }
 }
 
 /// One finished picture as the row remembers it.
@@ -150,6 +155,9 @@ pub struct Job {
 
 const COLUMNS: &str = "app_id, person, user_id, job_key, request_hash, state, attempt, images, units, resolution, class, lease_until,
     started_at, bank, bank_held, credits_held, spend_held, outcome, reason, pictures, served_by";
+
+/// What the size of a Max picture is called, in a job and to the app that asked for it.
+const MAX_SIZE: &str = "Max";
 
 const JOB: &str = "app_id = ?1 AND person = ?2 AND job_key = ?3 AND attempt = ?4";
 
@@ -293,7 +301,7 @@ async fn start(db: &impl D1Exec, ask: &Ask<'_>, now: i64) -> Result<bool, AppErr
                 ask.hash.into(),
                 ask.kind.as_str().into(),
                 i64::from(ask.images).into(),
-                ask.resolution.name().into(),
+                ask.size().into(),
                 ask.units().into(),
                 (now + LEASE).into(),
                 now.into(),

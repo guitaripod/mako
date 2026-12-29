@@ -61,10 +61,10 @@ async fn tiers(db: &D1Database, app_id: &str) -> std::result::Result<Vec<Tier>, 
 }
 
 /// The median seconds from the ask to the picture in a guarded tenant's hands, both checks among them, as
-/// `scripts/picture-times.mjs` measured on 2026-12-29.
+/// `scripts/picture-times.mjs` measured on 2026-12-29. Max is what a single one took that day.
 fn guarded_seconds(is_max: bool, size: Resolution) -> u32 {
     match size {
-        _ if is_max => 45,
+        _ if is_max => 48,
         Resolution::OneK => 11,
         Resolution::TwoK => 15,
         Resolution::FourK => 23,

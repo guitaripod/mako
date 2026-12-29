@@ -533,7 +533,8 @@ fn the_free_max_picture_pays_for_a_max_picture_and_for_nothing_else() {
     let bank = || world.db.int("SELECT COALESCE(SUM(pictures), 0) FROM picture_banks", &[]);
     assert_eq!(code(&world.paint("a", "a cat")), "painted");
     assert_eq!((taste(), bank(), world.balance()), (5, 19, 105));
-    assert_eq!(world.run_with(&world.db, &world.max_order("b", "a cat")).unwrap().units, 5);
+    let free = world.run_with(&world.db, &world.max_order("b", "a cat")).unwrap();
+    assert_eq!((free.units, free.resolution.as_str(), free.bank), (5, "Max", Some(Source::Taste)));
     assert_eq!((taste(), bank(), world.balance(), world.spent("free")), (0, 19, 105, 33_600));
     assert_eq!(world.run_with(&world.db, &world.max_order("c", "a cat")).unwrap().units, 5);
     assert_eq!((taste(), bank(), world.balance()), (0, 14, 105));

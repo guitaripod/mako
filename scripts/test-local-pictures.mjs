@@ -236,11 +236,12 @@ const parts = {
     check("one that was refused leaves it to be had", [refused.status === 200, await has()], [false, [4, true]]);
     const key = crypto.randomUUID();
     const made = await eve.paint("a harbour", { model: "max", key });
-    check("the first Max picture counts as five and takes none of the four", [made.status, made.json.picture?.counted, await has()], [200, 5, [4, false]]);
+    check("the first Max picture is called that, counts for nothing and takes none of the four", [made.status, made.json.picture?.resolution, made.json.picture?.counted, await has()], [200, "Max", 0, [4, false]]);
     check("asked for again by the same name it is the same picture", [(await eve.paint("a harbour", { model: "max", key })).json.data, await has()], [made.json.data, [4, false]]);
     check("a second one needs five", (await eve.paint("a", { model: "max" })).code, "insufficient_credits");
     await inside("/internal/wallet/grant", eve.bought());
-    check("and takes them once they are there", [(await eve.paint("a", { model: "max" })).status, await has()], [200, [9, false]]);
+    const second = await eve.paint("a", { model: "max" });
+    check("and takes them once they are there", [second.status, second.json.picture?.counted, await has()], [200, 5, [9, false]]);
   },
 
   async "sizes, several at once and changing a picture"() {
