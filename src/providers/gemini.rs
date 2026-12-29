@@ -193,6 +193,20 @@ struct GenerationConfig {
     image_config: Option<ImageConfig>,
     #[serde(rename = "thinkingConfig", skip_serializing_if = "Option::is_none")]
     thinking_config: Option<ThinkingConfig>,
+    #[serde(rename = "responseFormat", default, skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormat>,
+}
+
+/// The file a picture is asked for as.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ResponseFormat {
+    image: ImageFormat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImageFormat {
+    #[serde(rename = "mimeType")]
+    mime_type: String,
 }
 
 /// Asks for what the model tries out before the picture it settles on, which Google does not charge for.
@@ -321,13 +335,17 @@ impl GeminiProvider {
     }
 
     /// Nothing is said of the shape or the size unless one was asked for, so the older models read what they always did.
-    fn image_generation_config(aspect_ratio: Option<&str>, resolution: Resolution) -> Option<GenerationConfig> {
+    /// A guarded tenant's larger pictures come as JPEG: as PNG one at 4K is 13 MB, which the check has to be sent and a phone
+    /// has to fetch.
+    fn image_generation_config(aspect_ratio: Option<&str>, resolution: Resolution, is_strict: bool) -> Option<GenerationConfig> {
+        let is_large = is_strict && resolution.is_larger();
         let image_size = resolution.is_larger().then(|| resolution.name().to_string());
         let is_told = aspect_ratio.is_some() || image_size.is_some();
         Some(GenerationConfig {
             response_modalities: vec!["TEXT".to_string(), "IMAGE".to_string()],
             image_config: is_told.then(|| ImageConfig { aspect_ratio: aspect_ratio.map(str::to_string), image_size }),
             thinking_config: None,
+            response_format: is_large.then(|| ResponseFormat { image: ImageFormat { mime_type: "IMAGE_JPEG".to_string() } }),
         })
     }
 
@@ -444,7 +462,7 @@ impl GeminiProvider {
         let request_body = GeminiRequest {
             contents: vec![GeminiContent { parts }],
             safety_settings: if is_strict { strict_settings() } else { Vec::new() },
-            generation_config: Self::image_generation_config(aspect_ratio, resolution),
+            generation_config: Self::image_generation_config(aspect_ratio, resolution, is_strict),
         };
 
         let mut failure = ImageFailure::Declined("no response".to_string());
@@ -960,8 +978,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_guarded_tenants_larger_pictures_come_as_jpeg() {
+        let asked = |size, is_strict| {
+            let config = serde_json::to_value(GeminiProvider::image_generation_config(None, size, is_strict)).unwrap();
+            config["responseFormat"]["image"]["mimeType"].as_str().map(str::to_string)
+        };
+        assert_eq!(asked(Resolution::FourK, true).as_deref(), Some("IMAGE_JPEG"));
+        assert_eq!(asked(Resolution::TwoK, true).as_deref(), Some("IMAGE_JPEG"));
+        assert_eq!((asked(Resolution::OneK, true), asked(Resolution::FourK, false)), (None, None));
+    }
+
+    #[test]
     fn the_image_config_says_only_what_was_asked_for() {
-        let config = |ratio, size| serde_json::to_value(GeminiProvider::image_generation_config(ratio, size)).unwrap();
+        let config = |ratio, size| serde_json::to_value(GeminiProvider::image_generation_config(ratio, size, false)).unwrap();
         assert!(config(None, Resolution::OneK).get("imageConfig").is_none());
         assert_eq!(config(None, Resolution::FourK)["imageConfig"], serde_json::json!({"imageSize": "4K"}));
         assert_eq!(config(Some("9:16"), Resolution::TwoK)["imageConfig"], serde_json::json!({"aspectRatio": "9:16", "imageSize": "2K"}));

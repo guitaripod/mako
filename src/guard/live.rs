@@ -154,18 +154,21 @@ impl LiveChecker {
         Err(last)
     }
 
-    /// The question about one picture, put together by the runtime.
+    /// The question about one picture, put together by the runtime. A sent one is quoted as JSON, because it is whatever
+    /// somebody sent; one that was made is base64 written here and needs nothing but its quotes.
     fn question(picture: &Picture<'_>) -> Result<JsValue, AppError> {
         let unreadable = || AppError::BadRequest("A picture must be a PNG, a JPEG or a WebP".to_string());
-        let (mime, base64) = match picture {
+        let quoted = match picture {
             Picture::Sent(sent) => {
                 let payload = check::payload_of(sent);
-                (check::mime_of_payload(payload).ok_or_else(unreadable)?, JsString::from(payload))
+                let mime = check::mime_of_payload(payload).ok_or_else(unreadable)?;
+                JSON::stringify(&format!("data:{mime};base64,{payload}").into()).map_err(|_| unreadable())?
             }
-            Picture::Made(bytes) => (check::mime_of(bytes).ok_or_else(|| AppError::InternalError("a model made no picture".to_string()))?, encoded(bytes)),
+            Picture::Made(bytes) => {
+                let mime = check::mime_of(bytes).ok_or_else(|| AppError::InternalError("a model made no picture".to_string()))?;
+                JsString::from(format!("\"data:{mime};base64,").as_str()).concat(&encoded(bytes)).concat(&JsString::from("\""))
+            }
         };
-        let url = JsString::from(format!("data:{mime};base64,").as_str()).concat(&base64);
-        let quoted = JSON::stringify(&url).map_err(|_| unreadable())?;
         let [before, after] = check::AROUND_PICTURE;
         Ok(JsString::from(before).concat(&quoted).concat(&JsString::from(after)).into())
     }
