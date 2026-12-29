@@ -493,6 +493,16 @@ const parts = {
       check("switched off, the catalog is empty", (await ask("GET", "/v1/images/models?sizes=1", { headers: eve.headers() })).json, { models: [] });
       check("the balance says so and nothing is painted", [(await eve.standing()).open, (await eve.paint()).code], [false, "provider_unavailable"]);
     });
+    const from = async (country) => {
+      const headers = { ...eve.headers(), "X-Midgar-Country": country };
+      const { models } = (await ask("GET", "/v1/images/models?sizes=1", { headers })).json;
+      const painted = await ask("POST", "/v1/images/generations", { headers, body: { model: "standard", prompt: "a harbour" } });
+      return [country, models.length, painted.code];
+    };
+    for (const country of ["CN", "HK", "MO", "RU"]) {
+      check(`${country} has an empty catalog and nothing is painted from there`, await from(country), [country, 0, "unavailable_in_region"]);
+    }
+    check("Taiwan has both models", (await from("TW")).slice(0, 2), ["TW", 2]);
     await sql("UPDATE apps SET image_guard = '{\"hourly\":\"many\"}' WHERE app_id = 'tailscode'");
     check("a guard nobody can read shuts the door", [(await eve.paint()).code, (await eve.standing()) ?? null], ["guard_unavailable", null]);
     await sql("UPDATE apps SET image_guard = '{\"consent\":1,\"device\":true,\"welcome\":{\"pictures\":5,\"max\":5}}' WHERE app_id = 'tailscode'");

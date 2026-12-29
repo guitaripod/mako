@@ -30,19 +30,32 @@ fn country_code(value: &str) -> Option<String> {
 /// header naming an unserved country. A header can only refuse its own sender, never lift Cloudflare's country, and a
 /// caller with no known country is served.
 fn refuses(path: &str, connection: Option<&str>, forwarded: Option<&str>) -> bool {
-    MODEL_ROUTES.contains(&path)
-        && [connection, forwarded]
-            .into_iter()
-            .flatten()
-            .filter_map(country_code)
-            .any(|code| MODEL_UNSERVED_COUNTRIES.contains(&code.as_str()))
+    MODEL_ROUTES.contains(&path) && is_unserved(connection, forwarded)
+}
+
+fn is_unserved(connection: Option<&str>, forwarded: Option<&str>) -> bool {
+    [connection, forwarded]
+        .into_iter()
+        .flatten()
+        .filter_map(country_code)
+        .any(|code| MODEL_UNSERVED_COUNTRIES.contains(&code.as_str()))
+}
+
+/// Whether a request comes from a country where no model call is made, so that what it could buy there is not offered.
+pub fn is_from_unserved(req: &Request) -> bool {
+    let (connection, forwarded) = countries(req);
+    is_unserved(connection.as_deref(), forwarded.as_deref())
+}
+
+/// The country Cloudflare resolved for the connection and the one the gateway passed on.
+fn countries(req: &Request) -> (Option<String>, Option<String>) {
+    (req.cf().and_then(|cf| cf.country()), req.headers().get(COUNTRY_HEADER).ok().flatten())
 }
 
 /// The 451 a model route answers from a country where no model call is made, before any credit is held or a provider
 /// is called; none for every other request.
 pub fn refusal(req: &Request) -> Option<Result<Response>> {
-    let connection = req.cf().and_then(|cf| cf.country());
-    let forwarded = req.headers().get(COUNTRY_HEADER).ok().flatten();
+    let (connection, forwarded) = countries(req);
     refuses(&req.path(), connection.as_deref(), forwarded.as_deref()).then(|| AppError::UnavailableInRegion.to_response())
 }
 

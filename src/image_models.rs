@@ -10,11 +10,14 @@ use crate::error::AppError;
 use crate::guard::people::person_of;
 use crate::guard::policy::GuardPolicy;
 use crate::providers::needs::{Needs, Resolution, SHAPES};
+use crate::region::is_from_unserved;
 
 /// The most pictures one press makes.
 const MOST_AT_ONCE: u8 = 4;
 const REFERENCES: u8 = 4;
 
+/// The catalog. A guarded tenant's is empty for whoever its pictures are not made for: while it is closed, and in a country
+/// where no model call is made. Its app then names neither the pictures nor the packs that hold them.
 pub async fn list(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     let db = ctx.env.d1("DB")?;
     let auth = match auth::authenticate_with_token(&req, &ctx.env, &db).await {
@@ -28,7 +31,7 @@ pub async fn list(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     };
     match tiers(&db, &auth.app_id).await {
         Ok(tiers) => {
-            let is_shut = guard.as_ref().is_some_and(|guard| !guard.is_open_to(&person_of(&auth.account)));
+            let is_shut = guard.as_ref().is_some_and(|guard| !guard.is_open_to(&person_of(&auth.account)) || is_from_unserved(&req));
             let offered = if is_shut { &[][..] } else { &tiers[..] };
             let models: Vec<Value> = offered.iter().map(|tier| guarded(described(tier, quotes_sizes), guard.as_ref())).collect();
             let mut response = Response::from_json(&json!({ "models": models }))?;
