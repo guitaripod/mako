@@ -93,6 +93,8 @@ pub struct Order<'a> {
     pub words: &'a str,
     /// Every picture that comes along, a mask among them, as the client sent it.
     pub attached: &'a [&'a str],
+    /// Whether the picture is of the Max tier, which has a free start of its own.
+    pub is_max: bool,
     /// What one picture of the balance is in credits.
     pub credits_each: i64,
     /// What the pictures may cost me at most, before the model has said.
@@ -335,7 +337,8 @@ impl<D: D1Exec, P: Purse, C: Checker, S: Shop, V: Vault, A: Painter, K: Desk, T:
             return Err(Refusal::TooMany { until: lately.day.first_at + DAY }.into());
         }
 
-        let helpings = self.shop.helpings(person).await?;
+        let mut helpings = self.shop.helpings(person).await?;
+        helpings.retain(|helping| order.is_max || !helping.for_max);
         let person = &people::read(self.db, job.app_id, job.person).await?;
         let totals = self.purse.totals().await?;
         let short = Refusal::Short { balance: totals.balance.clamp(0, i64::from(i32::MAX)) as i32 };

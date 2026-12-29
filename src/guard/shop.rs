@@ -1,5 +1,5 @@
 //! What a person has without buying pictures one by one: Pro's twenty a month, the fifty that come with Pro paid once,
-//! and five to start with. The ledger says what they hold; a wallet key or a row makes each of them happen once.
+//! and five to start with, beside one that only the Max tier can use. The ledger says what they hold; a wallet key or a row makes each of them happen once.
 //!
 //! A subscription only counts for who paid for it, so Family Sharing and Pro that was given bring no pictures. The five
 //! are for a device and not for an account: only one that Apple vouches for gets them, only one that has not made more
@@ -65,12 +65,13 @@ impl<D: D1Exec, P: Purse, H: Holdings, V: Vouch> PlanShop<'_, D, P, H, V> {
         &self.tenant.plans
     }
 
-    /// Gives the free start when it is still to be decided and the device may have it.
-    async fn welcome(&self, person: &Person) -> Result<(), AppError> {
+    /// Gives the free start when it is still to be decided and the device may have it. Answers with what the person has for
+    /// a Max picture alone.
+    async fn welcome(&self, person: &Person) -> Result<i64, AppError> {
         let welcome = self.tenant.guard.welcome;
-        let Some(midgar_id) = self.midgar_id else { return Ok(()) };
+        let Some(midgar_id) = self.midgar_id else { return Ok(person.taste) };
         if welcome.pictures == 0 || person.welcomed.is_some() || !self.vouch.is_attested() {
-            return Ok(());
+            return Ok(person.taste);
         }
         let app_id = self.tenant.app_id.as_str();
         let is_new = !crate::returning::is_returning(self.db, app_id, "midgar", midgar_id).await?;
@@ -79,8 +80,15 @@ impl<D: D1Exec, P: Purse, H: Holdings, V: Vouch> PlanShop<'_, D, P, H, V> {
             let credits = i64::from(welcome.pictures) * self.credits_each;
             self.purse.give(&welcome_key(app_id), credits, &format!("{} pictures to start with", welcome.pictures)).await?;
         }
-        people::decide_welcome(self.db, app_id, self.person, is_given, self.now).await?;
-        Ok(())
+        let taste = is_given.then_some(i64::from(welcome.max));
+        let is_decided = people::decide_welcome(self.db, app_id, self.person, taste, self.now).await?;
+        Ok(taste.filter(|_| is_decided).unwrap_or(0))
+    }
+
+    /// The Max picture everybody gets once, as a helping like the others.
+    fn tasted(&self, left: i64) -> Option<Helping> {
+        let limit = i64::from(self.tenant.guard.welcome.max);
+        (left > 0).then_some(Helping { source: Source::Taste, left, limit, sandbox: false, free: true, for_max: true, next_at: None })
     }
 
     /// Gives the pictures of a single payment that has not brought them yet. One that cost nothing is marked first.
@@ -112,6 +120,7 @@ impl<D: D1Exec, P: Purse, H: Holdings, V: Vouch> PlanShop<'_, D, P, H, V> {
                 limit: plan.keep,
                 sandbox: is_sandbox,
                 free: false,
+                for_max: false,
                 next_at: Some(bank.next_at()),
             });
         }
@@ -123,9 +132,10 @@ impl<D: D1Exec, P: Purse, H: Holdings, V: Vouch> Shop for PlanShop<'_, D, P, H, 
     /// A ledger that cannot be read shuts the door on somebody known to have a plan, because their pictures would come
     /// out of their wallet; anybody else has only the wallet either way.
     async fn helpings(&self, person: &Person) -> Result<Vec<Helping>, AppError> {
-        self.welcome(person).await?;
+        let taste = self.welcome(person).await?;
+        let mut all: Vec<Helping> = self.tasted(taste).into_iter().collect();
         if self.plans().is_empty() || self.midgar_id.is_none() {
-            return Ok(Vec::new());
+            return Ok(all);
         }
         for (environment, is_sandbox) in [(PRODUCTION, false), (SANDBOX, true)] {
             let held = match self.holdings.held(environment).await {
@@ -136,10 +146,11 @@ impl<D: D1Exec, P: Purse, H: Holdings, V: Vouch> Shop for PlanShop<'_, D, P, H, 
             self.once(&held, is_sandbox).await?;
             let helpings = self.monthly(&held, is_sandbox).await?;
             if !helpings.is_empty() {
-                return Ok(helpings);
+                all.extend(helpings);
+                break;
             }
         }
-        Ok(Vec::new())
+        Ok(all)
     }
 }
 
@@ -259,6 +270,20 @@ mod tests {
             world.visit(&production(vec![]), &phone, NOW).unwrap();
         }
         assert_eq!((world.totals().balance, world.person().welcomed, phone.asked.get()), (105, Some(true), 1));
+    }
+
+    #[test]
+    fn a_new_device_gets_one_max_picture_beside_the_five_and_sees_it_at_once() {
+        let world = World::new();
+        let held = production(vec![item(MONTHLY, "t1")]);
+        for _ in 0..2 {
+            let helpings = world.visit(&held, &phone(true, Some(1)), NOW).unwrap();
+            let seen: Vec<(i64, bool, bool)> = helpings.iter().map(|helping| (helping.left, helping.for_max, helping.free)).collect();
+            assert_eq!(seen, [(5, true, true), (20, false, false)]);
+        }
+        let world = World::new();
+        assert!(world.visit(&production(vec![]), &phone(true, Some(4)), NOW).unwrap().is_empty());
+        assert_eq!(world.person().taste, 0);
     }
 
     #[test]

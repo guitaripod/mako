@@ -16,6 +16,8 @@ use crate::wallet::d1::{int, text, D1Exec, Stmt};
 pub enum Source {
     /// A subscription, by its original transaction.
     Plan(String),
+    /// The Max picture everybody new gets once, in the row of whoever the job is for.
+    Taste,
     /// A week or a day of a tenant's older allowance.
     Allowance { bucket: Bucket, period: String, user_id: String },
 }
@@ -24,6 +26,7 @@ impl Source {
     pub fn name(&self) -> String {
         match self {
             Source::Plan(original) => format!("plan:{original}"),
+            Source::Taste => "taste:".to_string(),
             Source::Allowance { bucket, period, user_id } => format!("{}:{period}:{user_id}", bucket.key()),
         }
     }
@@ -32,6 +35,9 @@ impl Source {
         let (kind, rest) = name.split_once(':')?;
         if kind == "plan" {
             return Some(Source::Plan(rest.to_string()));
+        }
+        if kind == "taste" {
+            return Some(Source::Taste);
         }
         let bucket = Bucket::parse(kind)?;
         let (period, user_id) = rest.split_once(':')?;
@@ -50,6 +56,8 @@ pub struct Helping {
     pub sandbox: bool,
     /// It is shown rather than sold: the ceiling for what is free holds for it.
     pub free: bool,
+    /// Only a picture of the Max tier can use it.
+    pub for_max: bool,
     /// When the next ones come, where they come by themselves.
     pub next_at: Option<i64>,
 }
@@ -180,6 +188,10 @@ pub async fn hold(db: &impl D1Exec, job: &JobRef<'_>, helping: &Helping, units: 
                 Stmt { sql: format!("UPDATE picture_banks SET pictures = pictures - ?5 WHERE app_id = ?1 AND source = ?6 AND {is_held}"), params: take },
             ]
         }
+        Source::Taste => vec![
+            Stmt { sql: format!("{mark} AND COALESCE((SELECT taste FROM picture_people WHERE app_id = ?1 AND person = ?2), 0) >= ?5"), params: decide },
+            Stmt { sql: format!("UPDATE picture_people SET taste = taste - ?5 WHERE app_id = ?1 AND person = ?2 AND {is_held}"), params: take },
+        ],
         Source::Allowance { bucket, period, user_id } => {
             decide.extend([user_id.as_str().into(), bucket.key().into(), period.as_str().into(), helping.limit.into()]);
             take.extend([user_id.as_str().into(), bucket.key().into(), period.as_str().into()]);
@@ -213,6 +225,7 @@ pub fn give_back(job: &JobRef<'_>, source: &Source) -> Vec<Stmt> {
             params.push(original.as_str().into());
             Stmt { sql: format!("UPDATE picture_banks SET pictures = pictures + {held} WHERE app_id = ?1 AND source = ?5"), params }
         }
+        Source::Taste => Stmt { sql: format!("UPDATE picture_people SET taste = taste + {held} WHERE app_id = ?1 AND person = ?2"), params },
         Source::Allowance { bucket, period, user_id } => {
             params.extend([user_id.as_str().into(), bucket.key().into(), period.as_str().into()]);
             Stmt {
@@ -241,7 +254,7 @@ mod tests {
     }
 
     fn of(source: Source, left: i64, limit: i64) -> Helping {
-        Helping { source, left, limit, sandbox: false, free: false, next_at: None }
+        Helping { source, left, limit, sandbox: false, free: false, for_max: false, next_at: None }
     }
 
     #[test]
@@ -296,6 +309,24 @@ mod tests {
     }
 
     #[test]
+    fn the_free_max_picture_is_held_once_and_comes_back_when_nothing_was_painted() {
+        let db = LocalD1::migrated();
+        block_on(crate::guard::people::decide_welcome(&db, "tailscode", "ann", Some(5), on(1, 15))).unwrap();
+        painting(&db, "ann", "a");
+        let taste = of(Source::Taste, 5, 5);
+        let left = || db.int("SELECT taste FROM picture_people WHERE person = 'ann'", &[]);
+        let job = JobRef { app_id: "tailscode", person: "ann", key: "a", attempt: 1 };
+        assert!(!block_on(hold(&db, &job, &taste, 6)).unwrap());
+        assert!(block_on(hold(&db, &job, &taste, 5)).unwrap());
+        assert!(!block_on(hold(&db, &job, &taste, 5)).unwrap());
+        assert_eq!(left(), 0);
+        for _ in 0..2 {
+            block_on(db.batch(&give_back(&job, &Source::Taste))).unwrap();
+        }
+        assert_eq!(left(), 5);
+    }
+
+    #[test]
     fn an_older_allowance_is_held_the_same_way() {
         let db = LocalD1::migrated();
         painting(&db, "ann", "job");
@@ -316,6 +347,7 @@ mod tests {
     fn a_source_reads_back_as_it_was_written() {
         for source in [
             Source::Plan("2000000123".into()),
+            Source::Taste,
             Source::Allowance { bucket: Bucket::Runway, period: "2026-12-29".into(), user_id: "u:1".into() },
         ] {
             assert_eq!(Source::parse(&source.name()), Some(source));

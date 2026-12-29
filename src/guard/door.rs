@@ -40,9 +40,10 @@ const LONGEST_KEY: usize = 80;
 /// What a request may weigh beside its pictures.
 const REST_OF_BODY: u64 = 200_000;
 
-/// The most one picture may cost me at a size: the dearest model that makes it, and what an attached picture adds.
-fn most_micro_usd(resolution: Resolution) -> i64 {
+/// The most one picture may cost me: the dearest model that makes it at that size, and what an attached picture adds.
+fn most_micro_usd(is_max: bool, resolution: Resolution) -> i64 {
     match resolution {
+        _ if is_max => 300_000,
         Resolution::OneK | Resolution::TwoK => 60_000,
         Resolution::FourK => 123_000,
     }
@@ -297,8 +298,9 @@ async fn paint(req: &Request, caller: Caller<'_>, asked: Asked<'_>, wanted: Want
             },
             words: asked.words,
             attached: &asked.attached,
+            is_max: tier.name == edits::MAX,
             credits_each,
-            micro_usd: most_micro_usd(asked.resolution) * i64::from(asked.images),
+            micro_usd: most_micro_usd(tier.name == edits::MAX, asked.resolution) * i64::from(asked.images),
         };
         hands.run(&order).await
     }
@@ -492,6 +494,8 @@ pub struct Standing {
     /// one Apple vouches for.
     pub free: u32,
     pub welcome: String,
+    /// Whether the one free Max picture is still to be had.
+    pub max_free: bool,
     /// The consent given and the one asked for.
     pub consent: i64,
     pub consent_asked: i64,
@@ -536,13 +540,15 @@ async fn standing(env: &Env, db: &D1Database, auth: &AuthedUser, tenant: &Tenant
     let midgar_id = auth.account.midgar_id();
     let shop =
         PlanShop { db, purse: &purse, holdings: &holdings, vouch: &vouch, tenant, slug: &caller.slug, person, midgar_id, credits_each, now };
-    let helpings = shop.helpings(&people::read(db, &auth.app_id, person).await?).await?;
+    let mut helpings = shop.helpings(&people::read(db, &auth.app_id, person).await?).await?;
+    let max_free = helpings.iter().any(|helping| helping.for_max);
+    helpings.retain(|helping| !helping.for_max);
     let known: Person = people::read(db, &auth.app_id, person).await?;
     let totals = purse.totals().await?;
     let closing = strikes::closing(db, &auth.app_id, person, now).await?;
     let spent = ceilings::spent(db, &auth.app_id, &flow::day(now)).await?;
     let has_room = flow::plan_funding(1, credits_each, &helpings, totals, &known)
-        .is_none_or(|funding| ceilings::has_room(&spent, funding.class, most_micro_usd(Resolution::OneK), &tenant.guard.ceilings));
+        .is_none_or(|funding| ceilings::has_room(&spent, funding.class, most_micro_usd(false, Resolution::OneK), &tenant.guard.ceilings));
     Ok(Standing {
         open: tenant.guard.is_open_to(person),
         balance: totals.balance.max(0) / credits_each.max(1),
@@ -561,6 +567,7 @@ async fn standing(env: &Env, db: &D1Database, auth: &AuthedUser, tenant: &Tenant
             None => "open",
         }
         .to_string(),
+        max_free,
         consent: known.consent,
         consent_asked: tenant.guard.consent,
         closed: closing.map(|closing| ClosedStanding { reason: closing.reason, until: closing.until.map(moment) }),
@@ -668,6 +675,14 @@ struct Rehearsal {
     aspect_ratio: Option<String>,
     #[serde(default)]
     given: Vec<String>,
+    #[serde(default)]
+    is_max: bool,
+}
+
+impl Rehearsal {
+    fn tier(&self) -> &'static str {
+        if self.is_max { edits::MAX } else { edits::STANDARD }
+    }
 }
 
 /// `POST /internal/guard/rehearse`: one picture the way a tenant's are made, with both checks and the real models, for
@@ -705,7 +720,7 @@ async fn rehearsed(env: &Env, db: &D1Database, asked: Rehearsal) -> std::result:
     let given: Vec<&str> = asked.given.iter().map(String::as_str).collect();
     let what = Asked {
         kind: if given.is_empty() { Kind::Generation } else { Kind::Edit },
-        model: edits::STANDARD,
+        model: asked.tier(),
         words: &asked.words,
         attached: given.clone(),
         images: 1,
@@ -757,7 +772,7 @@ async fn rehearsed(env: &Env, db: &D1Database, asked: Rehearsal) -> std::result:
 
 /// A rehearsal's words as the models are asked for them.
 fn wanted_for(strict: Strict, asked: &Rehearsal, resolution: Resolution) -> Wanted {
-    let (prompt, model, aspect_ratio) = (asked.words.clone(), edits::STANDARD.to_string(), asked.aspect_ratio.clone());
+    let (prompt, model, aspect_ratio) = (asked.words.clone(), asked.tier().to_string(), asked.aspect_ratio.clone());
     if asked.given.is_empty() {
         return Wanted::Made(UnifiedImageRequest {
             strict: Some(strict),

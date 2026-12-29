@@ -8,19 +8,26 @@
  * twenty of a size, about a dollar at 1K and 2K and two and a half at 4K, and is run only when the timing itself is in
  * question. What a run may cost is printed first, and one over half a dollar is refused without `--spend` naming as much.
  *
- *   GUARD_INTERNAL_SECRET=… node scripts/picture-times.mjs [--count 1] [--sizes 1K] [--app tailscode] [--spend 1.20]
+ * `--max` makes them from the Max tier, which has one size and costs up to thirty cents each.
+ *
+ *   GUARD_INTERNAL_SECRET=… node scripts/picture-times.mjs [--count 1] [--sizes 1K | --max] [--app tailscode] [--spend 1.20]
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const option = (name, standard) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : standard);
+const IS_MAX = process.argv.includes("--max");
 const COUNT = Number(option("--count", "1"));
 const SIZES = option("--sizes", "1K").split(",");
 const APP = option("--app", "tailscode");
 const BASE = option("--base", "https://openai-image-proxy.guitaripod.workers.dev");
 const AT_ONCE = 4;
-const MOST_USD = { "1K": 0.06, "2K": 0.06, "4K": 0.123 };
+const MOST_USD = IS_MAX ? { "1K": 0.3 } : { "1K": 0.06, "2K": 0.06, "4K": 0.123 };
+if (IS_MAX && SIZES.join() !== "1K") {
+  console.error("Max has one size. Leave --sizes out.");
+  process.exit(2);
+}
 const UNASKED_USD = 0.5;
 const most = SIZES.reduce((sum, size) => sum + COUNT * (MOST_USD[size] ?? MOST_USD["4K"]), 0);
 console.log(`${COUNT} each of ${SIZES.join(", ")}: at most $${most.toFixed(2)}`);
@@ -35,7 +42,7 @@ async function rehearse(resolution, n) {
   const answer = await fetch(`${BASE}/internal/guard/rehearse`, {
     method: "POST",
     headers: { "content-type": "application/json", "X-Midgar-Internal": process.env.GUARD_INTERNAL_SECRET },
-    body: JSON.stringify({ app_id: APP, words: words[(n * 7) % words.length], resolution }),
+    body: JSON.stringify({ app_id: APP, words: words[(n * 7) % words.length], resolution, is_max: IS_MAX }),
   });
   const facts = answer.ok ? JSON.parse(answer.headers.get("x-midgar-rehearsal")) : { failed: answer.status };
   await answer.arrayBuffer();

@@ -159,16 +159,19 @@ struct Plan<'a> {
 
 impl Shop for Plan<'_> {
     async fn helpings(&self, person: &Person) -> Result<Vec<Helping>, AppError> {
-        let _ = person;
         if self.is_down.get() {
             return Err(AppError::InternalError("the ledger is out of reach".into()));
         }
+        let taste = Helping { source: Source::Taste, left: person.taste, limit: 5, sandbox: false, free: true, for_max: true, next_at: None };
+        let mut all: Vec<Helping> = Some(taste).filter(|taste| taste.left > 0).into_iter().collect();
         if !self.has_plan.get() {
-            return Ok(Vec::new());
+            return Ok(all);
         }
         let plan = policy::MonthlyPlan { pictures: 20, keep: 60, products: vec![] };
         let bank = bank::of_plan(self.db, "tailscode", PERSON, "t1", &plan, NOW).await?;
-        Ok(vec![Helping { source: Source::Plan("t1".into()), left: bank.pictures, limit: 60, sandbox: self.is_sandbox.get(), free: false, next_at: None }])
+        let sandbox = self.is_sandbox.get();
+        all.push(Helping { source: Source::Plan("t1".into()), left: bank.pictures, limit: 60, sandbox, free: false, for_max: false, next_at: None });
+        Ok(all)
     }
 }
 
@@ -223,9 +226,16 @@ impl World {
             },
             words,
             attached,
+            is_max: false,
             credits_each: 21,
             micro_usd: 42_000,
         }
+    }
+
+    /// The same picture from the Max tier, which counts as five.
+    fn max_order<'a>(&'a self, key: &'a str, words: &'a str) -> Order<'a> {
+        let order = self.order(key, words, &[]);
+        Order { ask: Ask { weight: 5, ..order.ask }, is_max: true, micro_usd: 300_000, ..order }
     }
 
     fn run_with<D: D1Exec>(&self, db: &D, order: &Order<'_>) -> Result<Job, Refusal> {
@@ -515,6 +525,39 @@ fn a_plan_is_used_before_the_wallet_and_shared_with_it_when_it_runs_short() {
 }
 
 #[test]
+fn the_free_max_picture_pays_for_a_max_picture_and_for_nothing_else() {
+    let world = World::new(105);
+    world.has_plan.set(true);
+    block_on(people::decide_welcome(&world.db, "tailscode", PERSON, Some(5), NOW)).unwrap();
+    let taste = || world.db.int("SELECT taste FROM picture_people", &[]);
+    let bank = || world.db.int("SELECT COALESCE(SUM(pictures), 0) FROM picture_banks", &[]);
+    assert_eq!(code(&world.paint("a", "a cat")), "painted");
+    assert_eq!((taste(), bank(), world.balance()), (5, 19, 105));
+    assert_eq!(world.run_with(&world.db, &world.max_order("b", "a cat")).unwrap().units, 5);
+    assert_eq!((taste(), bank(), world.balance(), world.spent("free")), (0, 19, 105, 33_600));
+    assert_eq!(world.run_with(&world.db, &world.max_order("c", "a cat")).unwrap().units, 5);
+    assert_eq!((taste(), bank(), world.balance()), (0, 14, 105));
+    assert!(world.is_settled());
+}
+
+#[test]
+fn a_max_picture_that_never_came_leaves_the_free_one_to_be_had() {
+    let world = World::new(0);
+    block_on(people::decide_welcome(&world.db, "tailscode", PERSON, Some(5), NOW)).unwrap();
+    let taste = || world.db.int("SELECT taste FROM picture_people", &[]);
+    world.answer(Err(NotPainted::Declined(Stop::by_provider(Reason::Sexual))));
+    assert_eq!(code(&world.run_with(&world.db, &world.max_order("a", "a cat"))), "moderation_blocked");
+    world.answer(Err(NotPainted::Down));
+    assert_eq!(code(&world.run_with(&world.db, &world.max_order("b", "a cat"))), "provider_unavailable");
+    assert_eq!((taste(), world.balance()), (5, 0));
+    world.answer(Ok(painted(&["one"])));
+    assert_eq!(code(&world.run_with(&world.db, &world.max_order("c", "a cat"))), "painted");
+    assert_eq!(taste(), 0);
+    assert_eq!(code(&world.run_with(&world.db, &world.max_order("d", "a cat"))), "insufficient_credits");
+    assert!(world.is_settled());
+}
+
+#[test]
 fn a_ledger_out_of_reach_shuts_the_door_and_takes_nothing() {
     let world = World::new(105);
     world.ledger_down.set(true);
@@ -677,7 +720,7 @@ fn a_crash_at_any_write_of_a_refusal_charges_nothing() {
 #[test]
 fn a_payment_is_planned_from_one_helping_and_the_wallet() {
     let person = Person::default();
-    let helping = |left, free| Helping { source: Source::Plan("t".into()), left, limit: 60, sandbox: false, free, next_at: None };
+    let helping = |left, free| Helping { source: Source::Plan("t".into()), left, limit: 60, sandbox: false, free, for_max: false, next_at: None };
     let totals = |balance, purchased| Totals { balance, purchased };
     let plan = |units, helpings: &[Helping], totals| plan_funding(units, 21, helpings, totals, &person);
     assert_eq!(plan(1, &[], totals(20, 0)), None);

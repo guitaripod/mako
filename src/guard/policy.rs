@@ -56,11 +56,13 @@ pub struct Ceilings {
     pub sandbox: f64,
 }
 
-/// The pictures a new person gets once, and how many keys their device may have made for the app in 30 days.
+/// The pictures a new person gets once, how many more that only the Max tier can use, and how many keys their device may
+/// have made for the app in 30 days.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Welcome {
     pub pictures: u32,
+    pub max: u32,
     pub keys: u32,
 }
 
@@ -81,7 +83,7 @@ impl Default for Ceilings {
 
 impl Default for Welcome {
     fn default() -> Self {
-        Self { pictures: 0, keys: 3 }
+        Self { pictures: 0, max: 0, keys: 3 }
     }
 }
 
@@ -328,7 +330,7 @@ mod tests {
     fn the_migration_guards_tailscode_and_leaves_every_other_tenant_as_it_was() {
         let db = LocalD1::migrated();
         let tailscode = block_on(load(&db, "tailscode")).unwrap().unwrap();
-        assert_eq!((tailscode.guard.consent, tailscode.guard.device, tailscode.guard.welcome.pictures), (1, true, 5));
+        assert_eq!((tailscode.guard.consent, tailscode.guard.device, tailscode.guard.welcome), (1, true, Welcome { pictures: 5, max: 5, keys: 3 }));
         assert!(!tailscode.guard.public);
         assert_eq!((tailscode.plans.monthly.pictures, tailscode.plans.monthly.keep, tailscode.plans.once.pictures), (20, 60, 50));
         assert_eq!(tailscode.plans.monthly.products.len(), 2);

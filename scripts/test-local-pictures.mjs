@@ -194,9 +194,10 @@ const parts = {
   async "the first picture"() {
     const eve = await Somebody.new({ agrees: false });
     const { models } = (await ask("GET", "/v1/images/models?sizes=1", { headers: eve.headers() })).json;
-    check("the catalog has one model that shows nothing early and takes six pictures", models.map((m) => [m.id, m.sketches, m.references]), [["standard", false, 6]]);
+    const told = models.map((m) => [m.id, m.price, m.sketches, m.references, m.controls.some((control) => control.id === "resolution")]);
+    check("the catalog has two models that show nothing early and take six pictures, one of them with sizes", told, [["standard", 1, false, 6, true], ["max", 5, false, 6, false]]);
     check("somebody new has five to start with and is asked for consent", await eve.standing(), {
-      open: true, balance: 5, bought: 0, plan: null, free: 5, welcome: "given", consent: 0, consent_asked: 1, closed: null, full_until: null, packs: true,
+      open: true, balance: 5, bought: 0, plan: null, free: 5, welcome: "given", max_free: true, consent: 0, consent_asked: 1, closed: null, full_until: null, packs: true,
     });
     const unasked = await eve.paint();
     check("nothing is painted before they agreed", [unasked.status, unasked.code], [403, "consent_needed"]);
@@ -224,6 +225,22 @@ const parts = {
     check("the file is gone", [(await load(url)).status, (await stored()).includes(fileOf(url))], [404, false]);
     check("asking again says that it was made and is gone", [(await eve.collect(key)).status, (await eve.paint("a harbour", { key })).code], [410, "picture_gone"]);
     check("and sending it away twice does no harm", (await eve.forget(key)).json, { deleted: 0 });
+  },
+
+  async "the one free Max picture"() {
+    const eve = await Somebody.new();
+    const has = async () => [await eve.left(), (await eve.standing()).max_free];
+    check("somebody new has five and one of Max", await has(), [5, true]);
+    check("an ordinary picture leaves it alone", [(await eve.paint()).status, await has()], [200, [4, true]]);
+    const refused = await eve.paint("MOCK_DECLINED", { model: "max" });
+    check("one that was refused leaves it to be had", [refused.status === 200, await has()], [false, [4, true]]);
+    const key = crypto.randomUUID();
+    const made = await eve.paint("a harbour", { model: "max", key });
+    check("the first Max picture counts as five and takes none of the four", [made.status, made.json.picture?.counted, await has()], [200, 5, [4, false]]);
+    check("asked for again by the same name it is the same picture", [(await eve.paint("a harbour", { model: "max", key })).json.data, await has()], [made.json.data, [4, false]]);
+    check("a second one needs five", (await eve.paint("a", { model: "max" })).code, "insufficient_credits");
+    await inside("/internal/wallet/grant", eve.bought());
+    check("and takes them once they are there", [(await eve.paint("a", { model: "max" })).status, await has()], [200, [9, false]]);
   },
 
   async "sizes, several at once and changing a picture"() {
@@ -441,7 +458,7 @@ const parts = {
     });
     await sql("UPDATE apps SET image_guard = '{\"hourly\":\"many\"}' WHERE app_id = 'tailscode'");
     check("a guard nobody can read shuts the door", [(await eve.paint()).code, (await eve.standing()) ?? null], ["guard_unavailable", null]);
-    await sql("UPDATE apps SET image_guard = '{\"consent\":1,\"device\":true,\"welcome\":{\"pictures\":5}}' WHERE app_id = 'tailscode'");
+    await sql("UPDATE apps SET image_guard = '{\"consent\":1,\"device\":true,\"welcome\":{\"pictures\":5,\"max\":5}}' WHERE app_id = 'tailscode'");
   },
 
   async "nobody else sees one"() {

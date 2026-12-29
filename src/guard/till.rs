@@ -262,7 +262,7 @@ mod tests {
         assert_eq!(used(), None);
         block_on(people::consent(&world.db, "tailscode", EVE, 1, NOW)).unwrap();
         assert_eq!(used(), Some(Used { share: 0, sampled: false }));
-        block_on(people::decide_welcome(&world.db, "tailscode", EVE, true, NOW)).unwrap();
+        block_on(people::decide_welcome(&world.db, "tailscode", EVE, Some(5), NOW)).unwrap();
         world.use_up(84, "p1");
         assert_eq!(used(), Some(Used { share: 40_000, sampled: true }));
         world.use_up(126, "p2");

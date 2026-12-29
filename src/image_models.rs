@@ -62,8 +62,9 @@ async fn tiers(db: &D1Database, app_id: &str) -> std::result::Result<Vec<Tier>, 
 
 /// The median seconds from the ask to the picture in a guarded tenant's hands, both checks among them, as
 /// `scripts/picture-times.mjs` measured on 2026-12-29.
-fn guarded_seconds(size: Resolution) -> u32 {
+fn guarded_seconds(is_max: bool, size: Resolution) -> u32 {
     match size {
+        _ if is_max => 45,
         Resolution::OneK => 11,
         Resolution::TwoK => 15,
         Resolution::FourK => 23,
@@ -76,11 +77,12 @@ fn guarded(mut model: Value, guard: Option<&GuardPolicy>) -> Value {
     if let Some(guard) = guard {
         model["references"] = json!(guard.inputs);
         model["sketches"] = json!(false);
-        model["seconds"] = json!(guarded_seconds(Resolution::OneK));
+        let is_max = model["id"] == edits::MAX;
+        model["seconds"] = json!(guarded_seconds(is_max, Resolution::OneK));
         let sizes = model["controls"].as_array_mut().into_iter().flatten().filter(|control| control["id"] == "resolution");
         for option in sizes.filter_map(|control| control["options"].as_array_mut()).flatten() {
             if let Some(size) = Resolution::ALL.into_iter().find(|size| option["value"] == size.name()) {
-                option["seconds"] = json!(guarded_seconds(size));
+                option["seconds"] = json!(guarded_seconds(is_max, size));
             }
         }
     }

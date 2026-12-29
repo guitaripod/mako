@@ -665,7 +665,7 @@ pub mod tests {
         let plan = MonthlyPlan { pictures: 20, keep: 60, products: vec![] };
         block_on(bank::of_plan(&db, "tailscode", "user:u1", "t1", &plan, NOW)).unwrap();
         go(&db, &ask("a", "h"), NOW);
-        let helping = Helping { source: Source::Plan("t1".into()), left: 20, limit: 60, sandbox: false, free: false, next_at: None };
+        let helping = Helping { source: Source::Plan("t1".into()), left: 20, limit: 60, sandbox: false, free: false, for_max: false, next_at: None };
         assert!(block_on(bank::hold(&db, &job("a", 1), &helping, 1)).unwrap());
         block_on(ceilings::reserve(&db, &job("a", 1), Class::Given, 84_000, "2026-12-29", &Ceilings::default())).unwrap();
         block_on(hold_credits(&db, &purse(&db), &job("a", 1), 21, "1 picture")).unwrap();

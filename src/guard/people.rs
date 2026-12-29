@@ -53,6 +53,8 @@ pub struct Person {
     pub consent: i64,
     /// Whether the free start was decided, and how.
     pub welcomed: Option<bool>,
+    /// What is left of the free start that only a Max picture can use.
+    pub taste: i64,
     pub device: Option<Device>,
     pub device_at: i64,
     /// What Apple is to be told about the device the next time it is seen.
@@ -80,7 +82,7 @@ impl Person {
 pub async fn read(db: &impl D1Exec, app_id: &str, person: &str) -> Result<Person, AppError> {
     let rows = db
         .rows(
-            "SELECT p.consent, p.welcome, p.device, p.device_at, p.device_wanted,
+            "SELECT p.consent, p.welcome, p.taste, p.device, p.device_at, p.device_wanted,
                     MAX(0, (SELECT COALESCE(SUM(credits), 0) FROM picture_sandbox WHERE person = ?2 AND app_id = ?1) - COALESCE(p.sandbox_spent, 0)) AS sandbox_left,
                     (SELECT COALESCE(SUM(credits), 0) FROM picture_sandbox WHERE person = ?2 AND app_id = ?1) AS sandbox_all,
                     (SELECT COALESCE(SUM(owed - paid), 0) FROM picture_debts WHERE person = ?2 AND app_id = ?1) AS owed,
@@ -94,6 +96,7 @@ pub async fn read(db: &impl D1Exec, app_id: &str, person: &str) -> Result<Person
     Ok(Person {
         consent: int(row, "consent").unwrap_or(0),
         welcomed: text(row, "welcome").map(|welcome| welcome == "given"),
+        taste: int(row, "taste").unwrap_or(0),
         device: text(row, "device").and_then(Device::parse),
         device_at: int(row, "device_at").unwrap_or(0),
         device_wanted: text(row, "device_wanted").and_then(Device::parse),
@@ -116,13 +119,15 @@ pub async fn consent(db: &impl D1Exec, app_id: &str, person: &str, version: i64,
     Ok(())
 }
 
-/// Decides the free start, once. True for the call that decided it.
-pub async fn decide_welcome(db: &impl D1Exec, app_id: &str, person: &str, given: bool, now: i64) -> Result<bool, AppError> {
+/// Decides the free start, once: with `taste` for a Max picture where it is given, or with nothing. True for the call that
+/// decided it.
+pub async fn decide_welcome(db: &impl D1Exec, app_id: &str, person: &str, given: Option<i64>, now: i64) -> Result<bool, AppError> {
     let changed = db
         .exec(
-            "INSERT INTO picture_people (app_id, person, welcome, welcome_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(app_id, person) DO UPDATE SET welcome = excluded.welcome, welcome_at = excluded.welcome_at WHERE welcome IS NULL",
-            &[app_id.into(), person.into(), if given { "given" } else { "none" }.into(), now.into()],
+            "INSERT INTO picture_people (app_id, person, welcome, welcome_at, taste) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(app_id, person) DO UPDATE SET welcome = excluded.welcome, welcome_at = excluded.welcome_at, taste = excluded.taste
+             WHERE welcome IS NULL",
+            &[app_id.into(), person.into(), if given.is_some() { "given" } else { "none" }.into(), now.into(), given.unwrap_or(0).into()],
         )
         .await?;
     Ok(changed > 0)
@@ -250,7 +255,9 @@ pub async fn merge(db: &impl D1Exec, from: &str, to: &str) -> Result<(), AppErro
         "UPDATE picture_banks SET person = ?2 WHERE person = ?1",
         "UPDATE picture_guard_log SET person = ?2 WHERE person = ?1",
         "UPDATE OR IGNORE picture_people SET person = ?2 WHERE person = ?1",
-        "UPDATE picture_people SET welcome = 'given' WHERE person = ?2 AND welcome IS NULL
+        "UPDATE picture_people SET welcome = 'given',
+           taste = COALESCE((SELECT o.taste FROM picture_people o WHERE o.person = ?1 AND o.app_id = picture_people.app_id), 0)
+         WHERE person = ?2 AND welcome IS NULL
            AND EXISTS (SELECT 1 FROM picture_people o WHERE o.person = ?1 AND o.app_id = picture_people.app_id AND o.welcome = 'given')",
         "INSERT INTO picture_closings (person, app_id, until, for_good, reason, by_whom, at)
            SELECT ?2, app_id, until, for_good, reason, by_whom, at FROM picture_closings WHERE person = ?1
@@ -290,13 +297,14 @@ mod tests {
     #[test]
     fn the_free_start_is_decided_once() {
         let db = LocalD1::migrated();
-        assert!(block_on(decide_welcome(&db, "tailscode", ANN, true, NOW)).unwrap());
-        assert!(!block_on(decide_welcome(&db, "tailscode", ANN, false, NOW)).unwrap());
-        assert_eq!(block_on(read(&db, "tailscode", ANN)).unwrap().welcomed, Some(true));
+        assert!(block_on(decide_welcome(&db, "tailscode", ANN, Some(5), NOW)).unwrap());
+        assert!(!block_on(decide_welcome(&db, "tailscode", ANN, None, NOW)).unwrap());
+        let ann = block_on(read(&db, "tailscode", ANN)).unwrap();
+        assert_eq!((ann.welcomed, ann.taste), (Some(true), 5));
         block_on(consent(&db, "tailscode", BEN, 1, NOW)).unwrap();
-        assert!(block_on(decide_welcome(&db, "tailscode", BEN, false, NOW)).unwrap());
+        assert!(block_on(decide_welcome(&db, "tailscode", BEN, None, NOW)).unwrap());
         let ben = block_on(read(&db, "tailscode", BEN)).unwrap();
-        assert_eq!((ben.consent, ben.welcomed), (1, Some(false)));
+        assert_eq!((ben.consent, ben.welcomed, ben.taste), (1, Some(false), 0));
     }
 
     #[test]
@@ -364,7 +372,7 @@ mod tests {
     #[test]
     fn a_merge_carries_debts_the_free_start_and_the_harder_closing_over() {
         let db = LocalD1::migrated();
-        block_on(decide_welcome(&db, "tailscode", ANN, true, NOW)).unwrap();
+        block_on(decide_welcome(&db, "tailscode", ANN, Some(5), NOW)).unwrap();
         block_on(consent(&db, "tailscode", BEN, 1, NOW)).unwrap();
         block_on(owe(&db, "tailscode", ANN, "t1", 210, NOW)).unwrap();
         let here = |until, for_good| Closing { app_id: "tailscode".into(), until, for_good, reason: "sexual".into() };
