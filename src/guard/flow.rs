@@ -306,6 +306,7 @@ impl<D: D1Exec, P: Purse, C: Checker, S: Shop, V: Vault, A: Painter, K: Desk, T:
         }
 
         let helpings = self.shop.helpings(person).await?;
+        let person = &people::read(self.db, job.app_id, job.person).await?;
         let totals = self.purse.totals().await?;
         let short = Refusal::Short { balance: totals.balance.clamp(0, i64::from(i32::MAX)) as i32 };
         let Some(funding) = plan_funding(units, order.credits_each, &helpings, totals, person) else { return Err(short.into()) };
