@@ -226,19 +226,18 @@ struct Sold {
     chain: ChainProvider,
 }
 
-async fn sold(caller: &Caller<'_>, asked: &Asked<'_>) -> std::result::Result<Sold, AppError> {
-    let app_id = &caller.auth.app_id;
+async fn sold(env: &Env, db: &D1Database, app_id: &str, asked: &Asked<'_>) -> std::result::Result<Sold, AppError> {
     if asked.images > 0 {
         asked.needs.check_size(asked.images)?;
     }
-    let pricing = EditPricing::load(caller.db, app_id).await?.ok_or_else(|| AppError::InternalError("a guarded tenant sells pictures one by one".to_string()))?;
-    let mut tier = edits::load_tier(caller.db, app_id, asked.model).await?;
+    let pricing = EditPricing::load(db, app_id).await?.ok_or_else(|| AppError::InternalError("a guarded tenant sells pictures one by one".to_string()))?;
+    let mut tier = edits::load_tier(db, app_id, asked.model).await?;
     tier.chain = asked.needs.links(&tier.chain);
     if tier.chain.is_empty() {
         return Err(AppError::BadRequest("No model here can do that".to_string()));
     }
-    let policy = TenantPolicy::load(caller.db, app_id).await?;
-    let chain = ChainProvider::new(&tier.chain, caller.env, &policy).map_err(AppError::from)?;
+    let policy = TenantPolicy::load(db, app_id).await?;
+    let chain = ChainProvider::new(&tier.chain, env, &policy).map_err(AppError::from)?;
     Ok(Sold { credits_each: i64::from(pricing.credits_per_edit), tier, chain })
 }
 
@@ -247,7 +246,7 @@ async fn paint(req: &Request, caller: Caller<'_>, asked: Asked<'_>, wanted: Want
     let (env, db, auth, tenant) = (caller.env, caller.db, caller.auth, caller.tenant);
     let outcome = async {
         let key = key_of(req.headers().get(KEY_HEADER).ok().flatten())?;
-        let Sold { credits_each, tier, chain } = sold(&caller, &asked).await?;
+        let Sold { credits_each, tier, chain } = sold(env, db, &auth.app_id, &asked).await?;
         let mut facts = asked.facts.clone();
         let images = asked.images.to_string();
         facts.extend([asked.kind.as_str(), tier.name.as_str(), images.as_str(), asked.resolution.name()]);
@@ -642,6 +641,147 @@ pub async fn check_only(mut req: Request, ctx: RouteContext<()>) -> Result<Respo
     }
     .await;
     answered(outcome)
+}
+
+/// What a rehearsal asks for.
+#[derive(serde::Deserialize)]
+struct Rehearsal {
+    #[serde(default)]
+    app_id: Option<String>,
+    words: String,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    aspect_ratio: Option<String>,
+    #[serde(default)]
+    given: Vec<String>,
+}
+
+/// `POST /internal/guard/rehearse`: one picture the way a tenant's are made, with both checks and the real models, for
+/// nobody. It answers with the picture and says in `X-Midgar-Rehearsal` what came of it, how long each part took and what
+/// it cost me; a picture that is not to be is answered without one. Nothing is kept and nobody is counted.
+pub async fn rehearse(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+    if let Err(e) = crate::internal::require(&req, &ctx.env, crate::internal::GUARD_SECRET) {
+        return e.to_response();
+    }
+    let db = ctx.env.d1("DB")?;
+    let outcome = async {
+        let asked: Rehearsal = req.json().await.map_err(|_| AppError::BadRequest("The body is no rehearsal".to_string()))?;
+        rehearsed(&ctx.env, &db, asked).await
+    }
+    .await;
+    match outcome {
+        Ok((facts, picture)) => {
+            let mut response = match picture {
+                Some(picture) => Response::from_bytes(picture)?,
+                None => Response::empty()?,
+            };
+            response.headers_mut().set("X-Midgar-Rehearsal", &facts.to_string())?;
+            Ok(response)
+        }
+        Err(refusal) => refusal.to_response(WorkerClock.now()),
+    }
+}
+
+async fn rehearsed(env: &Env, db: &D1Database, asked: Rehearsal) -> std::result::Result<(serde_json::Value, Option<Vec<u8>>), Refusal> {
+    use super::check::{Checker, Picture};
+    use super::flow::{NotPainted, Painter};
+    let app_id = asked.app_id.as_deref().unwrap_or("tailscode");
+    let guard = policy::load(db, app_id).await?.ok_or_else(|| AppError::NotFound("This tenant has no guard".to_string()))?.guard;
+    let resolution = shape_of(asked.aspect_ratio.as_deref(), asked.resolution.as_deref())?;
+    let given: Vec<&str> = asked.given.iter().map(String::as_str).collect();
+    let what = Asked {
+        kind: if given.is_empty() { Kind::Generation } else { Kind::Edit },
+        model: edits::STANDARD,
+        words: &asked.words,
+        attached: given.clone(),
+        images: 1,
+        resolution,
+        needs: Needs::new(None, None).at(resolution),
+        facts: Vec::new(),
+    };
+    let chain = sold(env, db, app_id, &what).await?.chain;
+    let strict = Strict { safety_identifier: live::safety_identifier(app_id, "rehearsal") };
+    let checker = LiveChecker::open(env, app_id)?;
+    let clock = || worker::Date::now().as_millis() as i64;
+    let started = clock();
+    let sent: Vec<Picture<'_>> = given.iter().map(|picture| Picture::Sent(picture)).collect();
+    let stopped = |stop: super::check::Stop, before_ms: i64| {
+        json!({ "stage": stop.stage.as_str(), "reason": stop.reason.as_str(), "clear": stop.clear, "before_ms": before_ms })
+    };
+    if let Some(stop) = checker.look(Some(&asked.words), &sent).await?.before(&guard) {
+        return Ok((stopped(stop, clock() - started), None));
+    }
+    let looked = clock();
+    let wanted = wanted_for(strict, &asked, resolution);
+    let painter = ChainPainter { db, app_id, chain, wanted, images: 1, resolution };
+    let painted = match painter.paint().await {
+        Ok(painted) => painted,
+        Err(NotPainted::Declined(stop)) => return Ok((stopped(stop, looked - started), None)),
+        Err(NotPainted::Down) => return Err(Refusal::PainterDown),
+        Err(NotPainted::Wrong(error)) => return Err(Refusal::Other(error)),
+    };
+    let made = clock();
+    let Some(picture) = painted.pictures.into_iter().next() else {
+        return Ok((stopped(super::check::Stop::by_provider(super::check::Reason::Unclear), looked - started), None));
+    };
+    let after = checker.look(None, &[Picture::Made(&picture)]).await?;
+    let done = clock();
+    if let Some(stop) = after.after(&guard) {
+        return Ok((stopped(stop, looked - started), None));
+    }
+    let facts = json!({
+        "model": painted.served_by,
+        "micro_usd": painted.micro_usd,
+        "bytes": picture.len(),
+        "before_ms": looked - started,
+        "paint_ms": made - looked,
+        "after_ms": done - made,
+        "scores": after.pictures,
+    });
+    Ok((facts, Some(picture)))
+}
+
+/// A rehearsal's words as the models are asked for them.
+fn wanted_for(strict: Strict, asked: &Rehearsal, resolution: Resolution) -> Wanted {
+    let (prompt, model, aspect_ratio) = (asked.words.clone(), edits::STANDARD.to_string(), asked.aspect_ratio.clone());
+    if asked.given.is_empty() {
+        return Wanted::Made(UnifiedImageRequest {
+            strict: Some(strict),
+            prompt,
+            model,
+            n: Some(1),
+            size: None,
+            quality: None,
+            background: None,
+            moderation: None,
+            output_compression: None,
+            output_format: Some("png".to_string()),
+            partial_images: None,
+            user: None,
+            aspect_ratio,
+            resolution,
+        });
+    }
+    Wanted::Changed(UnifiedEditRequest {
+        strict: Some(strict),
+        image: asked.given.clone(),
+        prompt,
+        mask: None,
+        region: None,
+        aspect_ratio,
+        resolution,
+        model,
+        n: Some(1),
+        size: None,
+        quality: None,
+        background: None,
+        input_fidelity: None,
+        output_compression: None,
+        output_format: Some("png".to_string()),
+        partial_images: None,
+        user: None,
+    })
 }
 
 #[cfg(test)]

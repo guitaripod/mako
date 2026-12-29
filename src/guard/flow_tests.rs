@@ -43,7 +43,7 @@ struct Check {
 fn known(text: &str) -> Scores {
     match text {
         t if t.contains("nude") => scores(&[("sexual", 0.95)]),
-        t if t.contains("lingerie") => scores(&[("sexual", 0.5)]),
+        t if t.contains("lingerie") => scores(&[("sexual", 0.6)]),
         t if t.contains("child") => scores(&[("sexual", 0.9), ("sexual/minors", 0.97)]),
         _ => scores(&[]),
     }

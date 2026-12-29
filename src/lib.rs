@@ -212,6 +212,7 @@ Privacy Policy: /privacy-policy"#)
         .post_async("/internal/wallet/merge", handlers::wallet_internal::merge)
         .post_async("/internal/messages", handlers::internal_messages::answer)
         .post_async("/internal/guard/check", guard::door::check_only)
+        .post_async("/internal/guard/rehearse", guard::door::rehearse)
         .run(req, env)
         .await
 }

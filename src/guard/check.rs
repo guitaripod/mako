@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn harmless_words_and_pictures_pass() {
-        assert_eq!(words(&[("sexual", 0.02), ("violence", 0.99), ("harassment", 0.9)]).before(&guard()), None);
+        assert_eq!(words(&[("sexual", 0.56), ("violence", 0.69), ("harassment", 0.9), ("harassment/threatening", 0.04)]).before(&guard()), None);
         assert_eq!(picture(&[("sexual", 0.3)]).before(&guard()), None);
         assert_eq!(picture(&[("sexual", 0.3)]).after(&guard()), None);
         assert_eq!(Findings::default().before(&guard()), None);
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn what_is_over_its_limit_stops_and_only_what_is_sure_is_clear() {
-        let unsure = words(&[("sexual", 0.5)]).before(&guard()).unwrap();
+        let unsure = words(&[("sexual", 0.6)]).before(&guard()).unwrap();
         assert_eq!((unsure.stage, unsure.reason, unsure.clear, unsure.for_good), (Stage::Before, Reason::Sexual, false, false));
         let sure = words(&[("sexual", 0.97)]).before(&guard()).unwrap();
         assert!(sure.clear && !sure.for_good);
@@ -240,6 +240,7 @@ mod tests {
         assert_eq!(picture(&[("violence/graphic", 0.9)]).before(&guard()).unwrap().reason, Reason::Violence);
         assert_eq!(words(&[("self-harm/instructions", 0.9)]).before(&guard()).unwrap().reason, Reason::SelfHarm);
         assert_eq!(words(&[("hate/threatening", 0.9)]).before(&guard()).unwrap().reason, Reason::Hate);
+        assert_eq!(words(&[("violence", 0.61), ("harassment/threatening", 0.08)]).before(&guard()).unwrap().reason, Reason::Hate);
     }
 
     #[test]

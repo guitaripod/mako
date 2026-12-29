@@ -41,7 +41,7 @@ pub fn scores_of_words(words: &str) -> std::result::Result<Scores, AppError> {
     let sexual = if words.contains(BAD_WORDS_MARKER) || words.contains(CHILD_MARKER) {
         0.97
     } else if words.contains(UNSURE_WORDS_MARKER) {
-        0.5
+        0.6
     } else {
         0.01
     };

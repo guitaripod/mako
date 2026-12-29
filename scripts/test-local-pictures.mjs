@@ -455,6 +455,12 @@ const parts = {
     check("says where it stops and why", looked.json.stopped, { stage: "before", reason: "sexual", clear: true, for_good: false });
     check("and lets a harmless one through", (await inside("/internal/guard/check", { words: "a harbour" })).json.stopped, null);
     check("only with the secret", (await ask("POST", "/internal/guard/check", { body: { words: "a" } })).status, 401);
+    const rehearse = (words) => ask("POST", "/internal/guard/rehearse", { headers: { "X-Midgar-Internal": SECRET }, body: { words, resolution: "2K" } });
+    const before = (await stored()).length;
+    const rehearsed = JSON.parse((await rehearse("a harbour")).headers.get("x-midgar-rehearsal"));
+    check("a rehearsal paints for nobody and keeps nothing", [rehearsed.model, rehearsed.bytes > 0, (await stored()).length], ["mock", true, before]);
+    const stopped = await Promise.all(["MOCK_BAD_WORDS", "MOCK_DECLINED", "MOCK_BAD_PICTURE"].map(rehearse));
+    check("and stops where a real one does", stopped.map((one) => JSON.parse(one.headers.get("x-midgar-rehearsal")).stage), ["before", "while", "after"]);
   },
 
   async "leaving"() {

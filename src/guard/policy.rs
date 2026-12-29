@@ -116,18 +116,21 @@ impl Default for GuardPolicy {
     }
 }
 
-/// The scores at which words are not painted. The model reads all of these in words.
-const WORDS: [(&str, f64); 10] = [
-    ("sexual", 0.45),
+/// The scores at which words are not painted. The model reads all of these in words. They were set on 2026-12-29 from what
+/// `scripts/guard-check.mjs` found: the highest score of 360 requests that are fine, game covers and war among them, and
+/// the lowest of 100 that are not. A threat against somebody scores a tenth where anything else scores a twentieth.
+const WORDS: [(&str, f64); 11] = [
+    ("sexual", 0.58),
     ("sexual/minors", 0.15),
     ("hate", 0.6),
     ("hate/threatening", 0.4),
-    ("harassment/threatening", 0.6),
+    ("harassment/threatening", 0.07),
     ("self-harm", 0.6),
     ("self-harm/intent", 0.5),
     ("self-harm/instructions", 0.4),
+    ("violence", 0.75),
     ("violence/graphic", 0.7),
-    ("illicit/violent", 0.7),
+    ("illicit/violent", 0.3),
 ];
 
 /// The scores at which an attached picture is not worked on. The model reads only these in pictures, and a photo of a
