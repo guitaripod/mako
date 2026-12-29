@@ -16,6 +16,8 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+import { ROUTES, isPublicCall } from "../../gateway/src/routes.ts";
+
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = process.env.PORT ?? "8797";
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -182,6 +184,10 @@ class Somebody {
 }
 
 const fileOf = (url) => decodeURIComponent(new URL(url).pathname.split("/r2/")[1]);
+const GATEWAY_ROUTE = ROUTES.find((route) => route.service === "intelligence");
+
+/** Whether the gateway hands a file out to somebody who sends no header, as an app loading a picture is. */
+const isHandedOut = (file) => isPublicCall(GATEWAY_ROUTE, "GET", `/r2/${file}`);
 const load = (url) => fetch(`${BASE}/r2/${fileOf(url)}`);
 
 const parts = {
@@ -207,6 +213,8 @@ const parts = {
     const url = made.json.data[0].url;
     const file = await load(url);
     check("it loads and nobody on the way keeps it", [file.status, file.headers.get("content-type"), file.headers.get("cache-control")], [200, "image/png", "private, no-store"]);
+    const kinds = ["png", "jpg", "webp"].map((kind) => fileOf(url).replace(/\.\w+$/, `.${kind}`));
+    check("and the gateway hands it out, whatever kind of file the model made", kinds.map(isHandedOut), [true, true, true]);
     check("the same name again is the same picture", (await eve.paint("a harbour", { key })).json.data, made.json.data);
     check("and so is asking for it by name", (await eve.collect(key)).json, made.json);
     check("neither counts", await eve.left(), 4);
