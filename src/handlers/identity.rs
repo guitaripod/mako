@@ -1,4 +1,4 @@
-use worker::{Request, Response, RouteContext, Result, console_log, D1Database, Fetch, Method, Headers, RequestInit, RateLimiter};
+use worker::{Request, Response, RouteContext, Result, console_log, D1Database, RateLimiter};
 use crate::error::AppError;
 use crate::auth::{resolve_app_id, authenticate, authenticate_account, issue_api_key, validate_api_key};
 use crate::api_keys::NewCredentials;
@@ -13,11 +13,9 @@ use uuid::Uuid;
 use chrono::Utc;
 
 #[cfg(not(target_os = "windows"))]
-use jwt_simple::prelude::*;
+use crate::device_check::DeviceCheckConfig;
 
 const ANON_PROVIDER: &str = "anonymous";
-const DEVICECHECK_HOST_PROD: &str = "https://api.devicecheck.apple.com";
-const DEVICECHECK_HOST_DEV: &str = "https://api.development.devicecheck.apple.com";
 
 #[derive(Debug, Serialize)]
 pub struct IdentityResponse {
@@ -139,7 +137,7 @@ async fn register_with_devicecheck(
     device_token: &str,
     client_device_id: &str,
 ) -> std::result::Result<Response, AppError> {
-    let cfg = DeviceCheckConfig::load(ctx)?;
+    let cfg = DeviceCheckConfig::load(&ctx.env)?;
     let jwt = cfg.sign_jwt()?;
     let host = cfg.validate_device(&jwt, device_token).await?;
 
@@ -173,192 +171,6 @@ async fn free_start_bit(db: &D1Database, app_id: &str) -> Option<u8> {
             None
         }
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-struct DeviceCheckConfig {
-    bases: Vec<&'static str>,
-    team_id: String,
-    key_id: String,
-    private_key: String,
-}
-
-#[cfg(not(target_os = "windows"))]
-impl DeviceCheckConfig {
-    fn load(ctx: &RouteContext<()>) -> std::result::Result<Self, AppError> {
-        let team_id = ctx
-            .env
-            .var("APPLE_TEAM_ID")
-            .map(|v| v.to_string())
-            .map_err(|_| AppError::InternalError("APPLE_TEAM_ID not configured".to_string()))?;
-
-        let key_id = ctx
-            .env
-            .var("DEVICECHECK_KEY_ID")
-            .map(|v| v.to_string())
-            .or_else(|_| ctx.env.secret("DEVICECHECK_KEY_ID").map(|v| v.to_string()))
-            .map_err(|_| AppError::InternalError("DEVICECHECK_KEY_ID not configured".to_string()))?;
-
-        let private_key = ctx
-            .env
-            .secret("DEVICECHECK_PRIVATE_KEY")
-            .map(|v| v.to_string())
-            .map_err(|_| AppError::InternalError("DEVICECHECK_PRIVATE_KEY not configured".to_string()))?;
-
-        let bases = Self::ordered_bases(ctx);
-
-        Ok(Self { bases, team_id, key_id, private_key })
-    }
-
-    /// Both DeviceCheck hosts to try, ordered by likely match. A DCDevice token
-    /// validates against exactly one Apple environment — development for
-    /// Xcode/TestFlight-internal builds, production for App Store builds — and the
-    /// server cannot tell which from the token. So we ALWAYS try both hosts;
-    /// `ENVIRONMENT` only chooses which to try first to save a round-trip in the
-    /// common case. Correctness is order-independent. This removes the need to
-    /// flip a `DEVICECHECK_ENV` flag when shipping.
-    fn ordered_bases(ctx: &RouteContext<()>) -> Vec<&'static str> {
-        let environment = ctx
-            .env
-            .var("ENVIRONMENT")
-            .map(|v| v.to_string())
-            .unwrap_or_else(|_| "development".to_string());
-
-        if environment == "production" {
-            vec![DEVICECHECK_HOST_PROD, DEVICECHECK_HOST_DEV]
-        } else {
-            vec![DEVICECHECK_HOST_DEV, DEVICECHECK_HOST_PROD]
-        }
-    }
-
-    fn sign_jwt(&self) -> std::result::Result<String, AppError> {
-        let claims = Claims::create(Duration::from_mins(10)).with_issuer(&self.team_id);
-
-        let key_pair = ES256KeyPair::from_pem(&self.private_key)
-            .map_err(|e| AppError::InternalError(format!("Failed to parse DeviceCheck key: {}", e)))?
-            .with_key_id(&self.key_id);
-
-        key_pair
-            .sign(claims)
-            .map_err(|e| AppError::InternalError(format!("Failed to sign DeviceCheck JWT: {}", e)))
-    }
-
-    fn request_body(&self, device_token: &str) -> Value {
-        json!({
-            "device_token": device_token,
-            "transaction_id": Uuid::new_v4().to_string(),
-            "timestamp": Utc::now().timestamp_millis(),
-        })
-    }
-
-    async fn post(&self, base: &str, jwt: &str, path: &str, body: &Value) -> std::result::Result<Response, AppError> {
-        let url = format!("{}{}", base, path);
-        let headers = Headers::new();
-        headers.set("Authorization", &format!("Bearer {}", jwt))?;
-        headers.set("Content-Type", "application/json")?;
-
-        let body_str = body.to_string();
-        let request = Request::new_with_init(
-            &url,
-            RequestInit::new()
-                .with_method(Method::Post)
-                .with_headers(headers)
-                .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body_str))),
-        )?;
-
-        Fetch::Request(request)
-            .send()
-            .await
-            .map_err(AppError::from)
-    }
-
-    /// Confirm the DeviceCheck token is genuine by trying BOTH Apple environments.
-    /// A token is valid for exactly one environment, so the wrong host returns a
-    /// non-2xx while the right host returns 2xx. Success = any host returns 2xx.
-    /// A forged/expired token gets a non-2xx from BOTH hosts => 400 (reject, no
-    /// grant). If Apple is never reached on any host (transport error or 429
-    /// throttle), the device is NOT at fault => 500 so the client retries, rather
-    /// than a permanent 400 deny of a legitimate paying device.
-    async fn validate_device(&self, jwt: &str, device_token: &str) -> std::result::Result<&'static str, AppError> {
-        let mut saw_http_response = false;
-        let mut saw_unavailable = false;
-        let mut last_status = 0u16;
-
-        for base in &self.bases {
-            let body = self.request_body(device_token);
-            let mut resp = match self.post(base, jwt, "/v1/validate_device_token", &body).await {
-                Ok(resp) => resp,
-                Err(e) => {
-                    console_log!("DeviceCheck transport error on {}: {:?}", base, e);
-                    saw_unavailable = true;
-                    continue;
-                }
-            };
-
-            let status = resp.status_code();
-            if (200..300).contains(&status) {
-                return Ok(base);
-            }
-            if status == 429 {
-                console_log!("DeviceCheck throttled (429) on {}", base);
-                saw_unavailable = true;
-                continue;
-            }
-
-            saw_http_response = true;
-            last_status = status;
-            let detail = resp.text().await.unwrap_or_default();
-            console_log!("DeviceCheck non-2xx on {}: {}", base, crate::redact::provider_error_summary(status, &detail));
-        }
-
-        validation_outcome(saw_http_response, saw_unavailable, last_status).map(|_| self.bases[0])
-    }
-
-    /// The device's two bits from the host that validated its token. Anything but a 2xx answer reads as unknown, so
-    /// the registration goes on as if no bit were claimed.
-    async fn read_bits(&self, host: &str, jwt: &str, device_token: &str) -> Option<crate::device_bits::BitState> {
-        let body = self.request_body(device_token);
-        let mut resp = match self.post(host, jwt, "/v1/query_two_bits", &body).await {
-            Ok(resp) => resp,
-            Err(e) => {
-                console_log!("DeviceCheck bits could not be read on {}: {:?}", host, e);
-                return None;
-            }
-        };
-        let status = resp.status_code();
-        let text = resp.text().await.unwrap_or_default();
-        if !(200..300).contains(&status) {
-            console_log!("DeviceCheck bits read non-2xx on {}: {}", host, crate::redact::provider_error_summary(status, &text));
-            return None;
-        }
-        Some(crate::device_bits::parse_query(&text))
-    }
-
-    /// Writes the device's two bits. A failure is logged: the free start was already granted.
-    async fn write_bits(&self, host: &str, jwt: &str, device_token: &str, bits: (bool, bool)) {
-        let mut body = self.request_body(device_token);
-        body["bit0"] = json!(bits.0);
-        body["bit1"] = json!(bits.1);
-        match self.post(host, jwt, "/v1/update_two_bits", &body).await {
-            Ok(mut resp) if !(200..300).contains(&resp.status_code()) => {
-                let status = resp.status_code();
-                let text = resp.text().await.unwrap_or_default();
-                console_log!("DeviceCheck bits write non-2xx on {}: {}", host, crate::redact::provider_error_summary(status, &text));
-            }
-            Ok(_) => {}
-            Err(e) => console_log!("DeviceCheck bits could not be written on {}: {:?}", host, e),
-        }
-    }
-}
-
-/// How a DeviceCheck round that found no 2xx ends. A token is valid on exactly one Apple host, so a throttled (429) or
-/// unreachable host may be the device's own: any such answer makes the failure retryable (500) rather than a permanent
-/// 400, which only a round where every host answered with a rejection earns.
-fn validation_outcome(saw_http_response: bool, saw_unavailable: bool, last_status: u16) -> std::result::Result<(), AppError> {
-    if saw_unavailable || !saw_http_response {
-        return Err(AppError::InternalError("device validation unavailable".to_string()));
-    }
-    Err(AppError::BadRequest(format!("device validation failed (last status {})", last_status)))
 }
 
 /// Largest anonymous-registration body accepted. The request carries a DeviceCheck token and a device id, a few KB.
@@ -672,6 +484,7 @@ const USER_DATA_TABLES: &[&str] = &[
     "runways",
     "chat_requests",
     "purchase_refunds",
+    "picture_jobs",
     "wallet_links",
 ];
 
@@ -1008,7 +821,8 @@ mod tests {
 
 #[cfg(test)]
 mod registration_guard_tests {
-    use super::{body_too_large, validation_outcome};
+    use super::{body_too_large};
+    use crate::device_check::validation_outcome;
     use crate::error::AppError;
 
     #[test]

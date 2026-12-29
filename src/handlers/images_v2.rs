@@ -40,11 +40,24 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
     if let Err(e) = crate::rate_limit::enforce_write_rate_limit(&env, &app_id, &user_id, "image.generate").await {
         return e.to_response();
     }
+    let guarded = match guarded_tenant(&req, &env, &app_id).await {
+        Ok(guarded) => guarded,
+        Err(refused) => return refused,
+    };
 
     let body_text = match req.text().await {
         Ok(text) => text,
         Err(e) => return AppError::BadRequest(format!("Invalid request body: {}", e)).to_response(),
     };
+    if let Some(tenant) = guarded {
+        return match serde_json::from_str::<ImageGenerationRequest>(&body_text) {
+            Ok(asked) => {
+                drop(body_text);
+                crate::guard::door::make(&req, &env, &env.d1("DB")?, &auth, &tenant, asked).await
+            }
+            Err(e) => AppError::BadRequest(format!("Invalid request body: {}", worker::Error::from(e))).to_response(),
+        };
+    }
     if let Some(response) = crate::handlers::art::try_handle(&env, &auth, &body_text, start_time).await {
         return response;
     }
@@ -83,6 +96,7 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
     };
 
     let unified_request = UnifiedImageRequest {
+        strict: None,
         prompt: generation_req.prompt.clone(),
         model: generation_req.model.clone(),
         n: Some(generation_req.n),
@@ -350,6 +364,22 @@ pub async fn handle_edit(req: Request, ctx: RouteContext<()>) -> Result<Response
     edit(req, ctx.env, None).await
 }
 
+/// The guard the tenant's pictures run behind, or none for a tenant without one. One that cannot be read shuts the door,
+/// and so does a request heavier than the tenant reads, before it is.
+async fn guarded_tenant(req: &Request, env: &Env, app_id: &str) -> std::result::Result<Option<crate::guard::policy::Tenant>, Result<Response>> {
+    let db = env.d1("DB").map_err(Err)?;
+    match crate::guard::policy::load(&db, app_id).await {
+        Ok(Some(tenant)) if crate::guard::door::is_too_heavy(req, &tenant) => {
+            Err(AppError::BadRequest("The attached pictures are too large".to_string()).to_response())
+        }
+        Ok(tenant) => Ok(tenant),
+        Err(e) => {
+            log_error!("A tenant's guard cannot be read", json!({ "app_id": app_id, "error": format!("{e:?}") }));
+            Err(crate::guard::refusal::Refusal::Unavailable.to_response(Utc::now().timestamp()))
+        }
+    }
+}
+
 /// Changes pictures and answers with them, telling `watcher` what there is to see meanwhile.
 pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Result<Response> {
     let start_time = worker::Date::now().as_millis();
@@ -367,12 +397,19 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
     if let Err(e) = crate::rate_limit::enforce_write_rate_limit(&env, &app_id, &user_id, "image.edit").await {
         return e.to_response();
     }
+    let guarded = match guarded_tenant(&req, &env, &app_id).await {
+        Ok(guarded) => guarded,
+        Err(refused) => return refused,
+    };
 
     let edit_req: ImageEditRequest = match req.json().await {
         Ok(req) => req,
         Err(e) => return AppError::BadRequest(format!("Invalid request body: {}", e)).to_response(),
     };
 
+    if let Some(tenant) = guarded {
+        return crate::guard::door::change(&req, &env, &env.d1("DB")?, &auth, &tenant, edit_req).await;
+    }
     if edit_req.stream && watcher.is_none() {
         return AppError::BadRequest("Streaming is not supported yet".to_string()).to_response();
     }
@@ -408,6 +445,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
     }
 
     let unified_request = UnifiedEditRequest {
+        strict: None,
         image: edit_req.image.clone(),
         prompt: edit_req.prompt.clone(),
         mask: edit_req.mask.clone(),
@@ -904,6 +942,8 @@ pub(crate) fn provider_failure_response(error_msg: &str, retry_subject: &str) ->
             param: None,
             code: Some(code.to_string()),
             balance: None,
+            reason: None,
+            until: None,
         },
     })
     .map(|r| r.with_status(status))

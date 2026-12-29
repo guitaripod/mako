@@ -41,6 +41,9 @@ pub enum AppError {
     /// 451 `unavailable_in_region`: a model route called from a country where no model call is made (`region.rs`).
     /// Nothing is held or charged.
     UnavailableInRegion,
+    /// 400 `moderation_blocked`: a model declined a guarded tenant's picture for the reason named (`guard::check::Reason`).
+    /// It ends the request: no other model is asked for what one has declined.
+    Declined(String),
 }
 
 /// What an error answers with, before it becomes a response.
@@ -74,6 +77,7 @@ impl AppError {
             AppError::UnverifiablePurchase(msg) => (400, "invalid_request_error", msg.clone(), "unverifiable_purchase", None),
             AppError::Refunded(msg) => (400, "invalid_request_error", msg.clone(), "refunded", None),
             AppError::NotConfigured(msg) => (503, "service_unavailable", msg.clone(), "not_configured", None),
+            AppError::Declined(_) => (400, "moderation_error", "This one isn't painted. Nothing was counted.".to_string(), "moderation_blocked", None),
             AppError::UnavailableInRegion => (451, "unavailable_in_region", "This is not available in your region. Nothing was charged.".to_string(), "unavailable_in_region", None),
         };
         ErrorParts { status, error_type, message, code, balance }
@@ -89,6 +93,8 @@ impl AppError {
                 param: None,
                 code: Some(parts.code.to_string()),
                 balance: parts.balance,
+                reason: None,
+                until: None,
             },
         }
     }
@@ -172,6 +178,9 @@ impl From<worker::Error> for AppError {
         if error_str.starts_with("AppError::UnavailableInRegion::") {
             return AppError::UnavailableInRegion;
         }
+        if let Some(reason) = error_str.strip_prefix("AppError::Declined::") {
+            return AppError::Declined(reason.to_string());
+        }
         if let Some(msg) = error_str.strip_prefix("AppError::CreditPending::") {
             return AppError::CreditPending(msg.to_string());
         }
@@ -217,6 +226,7 @@ impl From<AppError> for worker::Error {
             AppError::ContentBlocked => "AppError::ContentBlocked::".to_string(),
             AppError::WalletUnavailable => "AppError::WalletUnavailable::".to_string(),
             AppError::UnavailableInRegion => "AppError::UnavailableInRegion::".to_string(),
+            AppError::Declined(reason) => format!("AppError::Declined::{}", reason),
         };
         worker::Error::RustError(encoded)
     }

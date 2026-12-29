@@ -3,6 +3,7 @@ use worker::{D1Database, Env, Request, Response, Result};
 use crate::auth::AuthedUser;
 use crate::credits::CreditPack;
 use crate::error::AppError;
+use crate::guard::till;
 use crate::handlers::credits::{ValidatePurchaseRequest, ValidatePurchaseResponse};
 use crate::ledgers::{Account, Ledgers};
 use crate::midgar_token::MidgarCaller;
@@ -98,6 +99,9 @@ async fn credit_signed(
         Err(error) => return pending(error).to_response(),
     };
     let credits = (pack.credits + pack.bonus_credits) as u32;
+    if let Err(error) = till::before_credit(db, app_id, account.user_id(), &transaction, credits).await {
+        return pending(error).to_response();
+    }
     let credited = credit_pack(
         db,
         &ledgers,
@@ -116,6 +120,9 @@ async fn credit_signed(
         Ok(Credit::Refunded) | Err(AppError::Refunded(_)) => return AppError::Refunded(REFUNDED_MESSAGE.to_string()).to_response(),
         Err(error) => return pending(error).to_response(),
     };
+    let wallets = crate::guard::live::wallets(env);
+    let paid = till::after_credit(db, wallets.as_ref(), app_id, account.user_id(), &transaction.transaction_id).await;
+    till::note_fault("a refunded pack's debt was not paid", paid);
     let new_balance = ledgers.get_user_balance(&account).await?;
     Response::from_json(&ValidatePurchaseResponse { success: true, purchase_id, credits_added: credits, new_balance })
 }

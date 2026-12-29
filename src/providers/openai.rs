@@ -4,6 +4,7 @@ use worker::{Env, Result, Fetch, Request as WorkerRequest, Method, Headers};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use uuid;
 use crate::error::AppError;
+use crate::guard::check::Reason;
 use crate::deployment::{DeploymentConfig, DeploymentMode};
 use crate::credits::estimate_image_cost;
 use super::route::Routing;
@@ -121,6 +122,11 @@ struct Completed {
     usage: Option<ImageUsage>,
 }
 
+/// How hard OpenAI's own filter looks. A client may ask for less, except where the tenant is guarded.
+fn moderation_for(requested: Option<&str>, is_strict: bool) -> Option<&str> {
+    if is_strict { Some("auto") } else { requested }
+}
+
 /// OpenAI's backgrounds; the old default `vivid` is not one of them and was rejected.
 fn background_for(requested: Option<&str>) -> &str {
     match requested {
@@ -130,15 +136,14 @@ fn background_for(requested: Option<&str>) -> &str {
 }
 
 impl OpenAIProvider {
-    pub fn new(env: &Env, model: &str, quality: Option<String>) -> Result<Self> {
+    pub fn new(env: &Env, model: &str, quality: Option<String>, app_id: Option<&str>) -> Result<Self> {
         let deployment_config = DeploymentConfig::from_env(env)
             .map_err(|e| worker::Error::from(AppError::InternalError(format!("Deployment config error: {:?}", e))))?;
 
         let api_key = match deployment_config.mode {
             DeploymentMode::Official => {
-                env.secret("OPENAI_API_KEY")
-                    .map_err(|_| worker::Error::RustError("OPENAI_API_KEY not configured".to_string()))?
-                    .to_string()
+                crate::tenant::secret_for(env, "OPENAI_API_KEY", app_id)
+                    .ok_or_else(|| worker::Error::RustError("OPENAI_API_KEY not configured".to_string()))?
             }
             DeploymentMode::SelfHosted => {
                 return Err(worker::Error::RustError("Self-hosted OpenAI is not supported".to_string()));
@@ -158,11 +163,11 @@ impl OpenAIProvider {
     }
 
     /// Reads OpenAI's answer, streamed or whole, into pictures of `format`.
-    async fn answer(&self, mut response: worker::Response, watcher: Option<&Watcher>, format: &str) -> Result<ProviderResponse> {
+    async fn answer(&self, mut response: worker::Response, watcher: Option<&Watcher>, format: &str, is_strict: bool) -> Result<ProviderResponse> {
         let status = response.status_code();
         if status >= 400 {
             let error_text = response.text().await.unwrap_or_default();
-            return Err(refusal(status, &error_text).into());
+            return Err(refusal(status, &error_text, is_strict).into());
         }
         let answer = match watcher {
             Some(watcher) => watched_answer(response, watcher).await?,
@@ -188,8 +193,11 @@ impl OpenAIProvider {
 }
 
 /// Why OpenAI made nothing: a request its policy refuses is the request's fault, everything else is not.
-fn refusal(status: u16, error_text: &str) -> AppError {
+fn refusal(status: u16, error_text: &str, is_strict: bool) -> AppError {
     if error_text.contains("content_policy_violation") || error_text.contains("moderation_blocked") {
+        if is_strict {
+            return AppError::Declined(Reason::Provider.as_str().to_string());
+        }
         return AppError::BadRequest(
             "Your request was rejected by OpenAI's content policy. Please try a different prompt or image.".to_string(),
         );
@@ -210,7 +218,7 @@ async fn watched_answer(mut response: worker::Response, watcher: &Watcher) -> Re
             last = Some(serde_json::from_slice(data)
                 .map_err(|e| AppError::InternalError(format!("Failed to parse OpenAI response: {}", e))));
         } else if name == "error" {
-            last = Some(Err(refusal(500, &String::from_utf8_lossy(data))));
+            last = Some(Err(refusal(500, &String::from_utf8_lossy(data), false)));
         }
         last.is_some()
     })
@@ -235,7 +243,7 @@ impl ImageProvider for OpenAIProvider {
         let watcher = watcher.filter(|_| streams(watcher, n));
         let background = background_for(request.background.as_deref());
         let format = format_for(request.output_format.as_deref(), background);
-        let request_body = json!({
+        let mut request_body = json!({
             "model": self.model,
             "prompt": request.prompt,
             "n": n,
@@ -244,14 +252,17 @@ impl ImageProvider for OpenAIProvider {
             "background": background,
             "output_format": format,
             "output_compression": request.output_compression.filter(|_| format != "png"),
-            "moderation": request.moderation,
+            "moderation": moderation_for(request.moderation.as_deref(), request.strict.is_some()),
             "partial_images": if watcher.is_some() { SKETCHES } else { request.partial_images.unwrap_or(0) },
             "stream": watcher.is_some(),
-            "user": request.user,
+            "user": request.user.as_ref().filter(|_| request.strict.is_none()),
         });
+        if let Some(strict) = &request.strict {
+            request_body["safety_identifier"] = strict.safety_identifier.as_str().into();
+        }
         let body = worker::wasm_bindgen::JsValue::from_str(&request_body.to_string());
         let response = self.send(OPENAI_GENERATIONS_TAIL, "application/json", body).await?;
-        self.answer(response, watcher, &format).await
+        self.answer(response, watcher, &format, request.strict.is_some()).await
     }
 
     async fn edit_image(&self, request: &UnifiedEditRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
@@ -298,7 +309,7 @@ impl ImageProvider for OpenAIProvider {
         let size = sent_size(self.model, request.aspect_ratio.as_deref(), request.size.as_deref());
         let sketches = if watcher.is_some() { SKETCHES } else { request.partial_images.unwrap_or(0) }.to_string();
         let quality = quality_for(self.model, self.quality.as_deref(), request.quality.as_deref());
-        let text_fields = vec![
+        let mut text_fields = vec![
             ("prompt", request.prompt.as_str()),
             ("model", self.model),
             ("n", n_str.as_str()),
@@ -310,6 +321,10 @@ impl ImageProvider for OpenAIProvider {
             ("stream", if watcher.is_some() { "true" } else { "false" }),
         ];
         
+        if let Some(strict) = &request.strict {
+            text_fields.extend([("moderation", moderation_for(None, true).unwrap_or("auto")), ("safety_identifier", strict.safety_identifier.as_str())]);
+        }
+
         for (name, value) in text_fields {
             body_parts.push(format!(
                 "--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
@@ -324,7 +339,7 @@ impl ImageProvider for OpenAIProvider {
             ).into_bytes());
         }
         
-        if let Some(user) = &request.user {
+        if let Some(user) = request.user.as_ref().filter(|_| request.strict.is_none()) {
             body_parts.push(format!(
                 "--{}\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\n{}\r\n",
                 boundary, user
@@ -337,7 +352,7 @@ impl ImageProvider for OpenAIProvider {
         
         let content_type = format!("multipart/form-data; boundary={}", boundary);
         let response = self.send(OPENAI_EDITS_TAIL, &content_type, worker::wasm_bindgen::JsValue::from(body)).await?;
-        self.answer(response, watcher, &format).await
+        self.answer(response, watcher, &format, request.strict.is_some()).await
     }
 
     fn estimate_cost(&self, request: &UnifiedImageRequest) -> CostEstimate {
@@ -415,9 +430,19 @@ mod tests {
 
     #[test]
     fn a_policy_refusal_is_the_requests_fault_and_an_outage_is_not() {
-        assert!(matches!(refusal(400, "{\"code\":\"moderation_blocked\"}"), AppError::BadRequest(_)));
-        assert!(matches!(refusal(400, "content_policy_violation"), AppError::BadRequest(_)));
-        assert!(matches!(refusal(503, "busy"), AppError::InternalError(_)));
+        assert!(matches!(refusal(400, "{\"code\":\"moderation_blocked\"}", false), AppError::BadRequest(_)));
+        assert!(matches!(refusal(400, "content_policy_violation", false), AppError::BadRequest(_)));
+        assert!(matches!(refusal(503, "busy", false), AppError::InternalError(_)));
+        assert!(matches!(refusal(400, "{\"code\":\"moderation_blocked\"}", true), AppError::Declined(reason) if reason == "provider"));
+        assert!(matches!(refusal(503, "busy", true), AppError::InternalError(_)));
+    }
+
+    #[test]
+    fn a_client_of_a_guarded_tenant_cannot_loosen_the_filter() {
+        assert_eq!(moderation_for(Some("low"), true), Some("auto"));
+        assert_eq!(moderation_for(None, true), Some("auto"));
+        assert_eq!(moderation_for(Some("low"), false), Some("low"));
+        assert_eq!(moderation_for(None, false), None);
     }
 
     #[test]

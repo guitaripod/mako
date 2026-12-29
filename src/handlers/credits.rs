@@ -8,6 +8,9 @@ use crate::credits::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// What a guarded tenant must be given to sell anywhere but in the App Store.
+const WEB_PAYMENTS: &str = "credits.web";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreditBalanceResponse {
     pub balance: i32,
@@ -17,6 +20,10 @@ pub struct CreditBalanceResponse {
     /// Edits, tiers and the premium allowance or runway, for a tenant that sells edits (migration 035).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edits: Option<crate::edits::EditsSummary>,
+    /// Pictures and what stands in their way, for a tenant whose pictures run behind the guard (migration 060). Left out
+    /// when it cannot be told just now, which a client reads as "as before".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<crate::guard::door::Standing>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,16 +103,23 @@ pub async fn get_balance(req: Request, ctx: RouteContext<()>) -> Result<Response
             crate::handlers::chat_alias::WeeklyBalance { limit: plan.limit, remaining, resets_at: plan.resets_at },
         );
     }
-    let edits = match crate::edits::EditPricing::load(&db, &auth.app_id).await {
-        Ok(Some(pricing)) => Some(crate::edits::summary(&env, &db, &auth, &pricing, balance, chrono::Utc::now()).await),
-        _ => None,
+    let pricing = crate::edits::EditPricing::load(&db, &auth.app_id).await.ok().flatten();
+    let pictures = match &pricing {
+        Some(pricing) => crate::guard::door::told(&env, &db, &auth, i64::from(pricing.credits_per_edit)).await,
+        None => None,
     };
+    let edits = match &pricing {
+        Some(pricing) => Some(crate::edits::summary(&env, &db, &auth, pricing, balance, chrono::Utc::now()).await),
+        None => None,
+    };
+    let balance = pictures.as_ref().map_or(balance, |pictures| pictures.credits);
 
     Response::from_json(&CreditBalanceResponse {
         balance,
         currency: "credits".to_string(),
         weekly,
         edits,
+        pictures,
     })
 }
 
@@ -241,6 +255,9 @@ pub async fn purchase_credits(mut req: Request, ctx: RouteContext<()>) -> Result
     };
 
     let db = env.d1("DB")?;
+    if let Err(e) = crate::guard::policy::refuse_unless_offered(&db, &app_id, WEB_PAYMENTS).await {
+        return e.to_response();
+    }
     let packs = get_credit_packs_for_app(&app_id, &db).await;
     let pack = packs
         .iter()
@@ -780,6 +797,9 @@ pub async fn create_stripe_checkout(mut req: Request, ctx: RouteContext<()>) -> 
     
     let tenant_packs = {
         let db = env.d1("DB")?;
+        if let Err(e) = crate::guard::policy::refuse_unless_offered(&db, &user_id.1, WEB_PAYMENTS).await {
+            return e.to_response();
+        }
         get_credit_packs_for_app(&user_id.1, &db).await
     };
     let card = match card_pack(&tenant_packs, &checkout_req.pack_id) {
@@ -1180,7 +1200,7 @@ mod tests {
 
     #[test]
     fn a_balance_without_weekly_buckets_serializes_exactly_as_before() {
-        let response = CreditBalanceResponse { balance: 5, currency: "credits".to_string(), weekly: None, edits: None };
+        let response = CreditBalanceResponse { balance: 5, currency: "credits".to_string(), weekly: None, edits: None, pictures: None };
         assert_eq!(serde_json::to_string(&response).unwrap(), r#"{"balance":5,"currency":"credits"}"#);
     }
 
@@ -1191,7 +1211,7 @@ mod tests {
             "reading.v2".to_string(),
             crate::handlers::chat_alias::WeeklyBalance { limit: 3, remaining: 2, resets_at: "2026-10-12T00:00:00Z".to_string() },
         );
-        let response = CreditBalanceResponse { balance: 5, currency: "credits".to_string(), weekly: Some(weekly), edits: None };
+        let response = CreditBalanceResponse { balance: 5, currency: "credits".to_string(), weekly: Some(weekly), edits: None, pictures: None };
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["balance"], 5);
         assert_eq!(value["currency"], "credits");

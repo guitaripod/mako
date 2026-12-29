@@ -130,6 +130,7 @@ async fn start_inner(mut req: Request, ctx: RouteContext<()>) -> std::result::Re
     let db = ctx.env.d1("DB")?;
     let auth = authenticate_with_token(&req, &ctx.env, &db).await?;
     let ledgers = Ledgers::new(&ctx.env, &db);
+    crate::guard::policy::refuse_unless_offered(&db, &auth.app_id, CAPABILITY).await?;
     crate::rate_limit::enforce_write_rate_limit(&ctx.env, &auth.app_id, &auth.user_id, "realtime.start").await?;
 
     let body: StartRequest = req

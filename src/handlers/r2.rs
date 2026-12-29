@@ -22,20 +22,37 @@ pub async fn serve_image(_req: Request, ctx: RouteContext<()>) -> Result<Respons
     
     match object {
         Some(object) => {
+            let headers = Headers::new();
+            let kind = object.http_metadata().content_type;
+            headers.set("Content-Type", kind.as_deref().filter(|kind| kind.starts_with("image/")).unwrap_or("image/png"))?;
+            headers.set("Cache-Control", caching(&user_id))?;
+            headers.set("X-Content-Type-Options", "nosniff")?;
             let body = object.body()
                 .ok_or_else(|| AppError::InternalError("Image has no body".to_string()))?;
-            
-            let bytes = body.bytes().await
-                .map_err(|e| AppError::InternalError(format!("Failed to read image bytes: {}", e)))?;
-            
-            let headers = Headers::new();
-            headers.set("Content-Type", "image/png")?;
-            headers.set("Cache-Control", "public, max-age=86400")?;
-            
-            Ok(Response::from_bytes(bytes)?.with_headers(headers))
+            Ok(Response::from_body(body.response_body()?)?.with_headers(headers))
         }
         None => {
             AppError::NotFound(format!("Image not found: {}", r2_key)).to_response()
         }
+    }
+}
+
+/// How long a picture may be kept on its way. One that is given to its maker alone is kept nowhere but with them.
+fn caching(folder: &str) -> &'static str {
+    if folder.starts_with(crate::guard::live::KEPT) {
+        "private, no-store"
+    } else {
+        "public, max-age=86400"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caching;
+
+    #[test]
+    fn a_picture_kept_for_its_maker_is_stored_nowhere_on_the_way() {
+        assert_eq!(caching("kept-9f0c"), "private, no-store");
+        assert_eq!(caching("0a4b"), "public, max-age=86400");
     }
 }

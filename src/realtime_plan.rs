@@ -229,6 +229,7 @@ mod tests {
             product_id: Some(product.to_string()),
             original_transaction_id: Some(original.to_string()),
             expires_date: Some(expires),
+            ..Default::default()
         }
     }
 

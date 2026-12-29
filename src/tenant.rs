@@ -16,6 +16,8 @@ pub struct TenantPolicy {
     /// Premium needs the tenant's own premium entitlement, and a ledger outage falls back to the last answer from the
     /// previous 24 hours instead of treating a paying user as free (migration 036).
     pub strict_premium: bool,
+    /// The tenant the row belongs to, whose own provider keys are used where it has any (`secret_for`).
+    pub app_id: Option<String>,
 }
 
 impl Default for TenantPolicy {
@@ -26,8 +28,22 @@ impl Default for TenantPolicy {
             art_credits: None,
             strict_purchases: false,
             strict_premium: false,
+            app_id: None,
         }
     }
+}
+
+/// The name a tenant's own copy of a secret has: `GEMINI_API_KEY_TAILSCODE`.
+pub fn own_secret(name: &str, app_id: &str) -> String {
+    let suffix: String = app_id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    format!("{name}_{suffix}")
+}
+
+/// A provider's key: the tenant's own, or the one all tenants share. A tenant with its own has its own project there, so
+/// its cap and its trouble are its own.
+pub fn secret_for(env: &worker::Env, name: &str, app_id: Option<&str>) -> Option<String> {
+    let read = |name: &str| env.secret(name).map(|secret| secret.to_string()).ok().filter(|secret| !secret.is_empty());
+    app_id.and_then(|app_id| read(&own_secret(name, app_id))).or_else(|| read(name))
 }
 
 impl TenantPolicy {
@@ -42,6 +58,7 @@ impl TenantPolicy {
                 .map(|n| n.max(0) as u32),
             strict_purchases: flag(row, "strict_purchases", defaults.strict_purchases),
             strict_premium: flag(row, "strict_premium", defaults.strict_premium),
+            app_id: row.get("app_id").and_then(|v| v.as_str()).map(str::to_string),
         }
     }
 
@@ -195,7 +212,7 @@ mod tests {
     #[test]
     fn a_row_without_the_new_columns_keeps_todays_behaviour() {
         let legacy_row = json!({"app_id": "pixie", "name": "Pixie", "premium_entitlement": null});
-        assert_eq!(TenantPolicy::from_row(&legacy_row), TenantPolicy::default());
+        assert_eq!(TenantPolicy::from_row(&legacy_row), TenantPolicy { app_id: Some("pixie".into()), ..TenantPolicy::default() });
         assert!(TenantPolicy::default().store_prompts);
         assert!(TenantPolicy::default().store_images);
         assert_eq!(TenantPolicy::default().art_credits, None);

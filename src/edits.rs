@@ -50,11 +50,15 @@ pub enum Bucket {
 }
 
 impl Bucket {
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Bucket::Premium => "premium",
             Bucket::Runway => "runway",
         }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        [Bucket::Premium, Bucket::Runway].into_iter().find(|bucket| bucket.key() == name)
     }
 }
 

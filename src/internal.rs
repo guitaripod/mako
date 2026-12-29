@@ -14,6 +14,10 @@ pub const GRANT_SECRET: &str = "WALLET_INTERNAL_SECRET";
 /// credits, but never create them.
 pub const LIFECYCLE_SECRET: &str = "WALLET_LIFECYCLE_SECRET";
 
+/// The secret that opens the guard's own routes: what somebody's record is, opening and closing by hand, and the check on
+/// its own.
+pub const GUARD_SECRET: &str = "GUARD_INTERNAL_SECRET";
+
 /// What a caller of an internal route is allowed to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {

@@ -44,6 +44,30 @@ impl IdentityService {
     }
 }
 
+/// The internal identity route that answers a Midgar ID's newest App Attest receipt for an app.
+const RECEIPT_URL: &str = "https://identity.internal/internal/receipt";
+
+impl IdentityService {
+    /// The receipt of the newest key this Midgar ID attested for the app, or none when there is none or identity does not
+    /// answer: the count it leads to is one wall of several.
+    pub async fn receipt(&self, midgar_id: &str, app_id: &str) -> Option<crate::app_attest::Receipt> {
+        let slug = crate::tenant::registry_slug(app_id);
+        let headers = Headers::new();
+        headers.set(INTERNAL_HEADER, &self.secret).ok()?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get).with_headers(headers);
+        let mut response = self.fetcher.fetch(format!("{RECEIPT_URL}/{midgar_id}/{slug}"), Some(init)).await.ok()?;
+        if response.status_code() != 200 {
+            return None;
+        }
+        let body = response.json::<Value>().await.ok()?;
+        Some(crate::app_attest::Receipt {
+            base64: body.get("receipt")?.as_str()?.to_string(),
+            is_development: body.get("environment").and_then(Value::as_str) == Some("development"),
+        })
+    }
+}
+
 impl IdentityLookup for IdentityService {
     async fn exists(&self, midgar_id: &str) -> Result<bool, AppError> {
         let headers = Headers::new();

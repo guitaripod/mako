@@ -174,6 +174,12 @@ pub struct ErrorDetail {
     /// The balance the caller holds, on a 402 whose check knew it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance: Option<i32>,
+    /// Which rule a guarded picture ran into (`guard::check::Reason`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When a closed or full guard opens again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

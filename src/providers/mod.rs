@@ -15,6 +15,14 @@ pub mod workers_ai;
 
 pub(crate) use gemini::split_image_input;
 
+/// How a guarded tenant asks (`crate::guard`): with every provider's filter on, and with a refusal that names itself and
+/// ends the request instead of being tried again or handed to the next model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Strict {
+    /// Who is asking, as a hash that says nothing else, so a provider can name one person instead of everybody.
+    pub safety_identifier: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnifiedImageRequest {
     pub prompt: String,
@@ -31,6 +39,7 @@ pub struct UnifiedImageRequest {
     /// One of `needs::SHAPES`, which wins over `size`.
     pub aspect_ratio: Option<String>,
     pub resolution: needs::Resolution,
+    pub strict: Option<Strict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +63,7 @@ pub struct UnifiedEditRequest {
     pub output_format: Option<String>,
     pub partial_images: Option<u8>,
     pub user: Option<String>,
+    pub strict: Option<Strict>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,10 +129,10 @@ pub fn provider_for(
         return Ok(Box::new(crate::mock::MockImageProvider));
     }
     if let Some(gemini_model) = gemini::GeminiImageModel::from_model_id(model) {
-        return Ok(Box::new(gemini::GeminiProvider::new(env, gemini_model, route::Routing::for_policy(env, policy)?)?));
+        return Ok(Box::new(gemini::GeminiProvider::new(env, gemini_model, route::Routing::for_policy(env, policy)?, policy.app_id.as_deref())?));
     }
     if openai::OPENAI_IMAGE_MODELS.contains(&model) {
-        return Ok(Box::new(openai::OpenAIProvider::new(env, model, quality)?));
+        return Ok(Box::new(openai::OpenAIProvider::new(env, model, quality, policy.app_id.as_deref())?));
     }
     if model == workers_ai::KLEIN_4B {
         return Ok(Box::new(workers_ai::WorkersAiProvider::new(env, workers_ai::KLEIN_4B)?));

@@ -57,6 +57,19 @@ pub struct LedgerEntitlement {
     pub original_transaction_id: Option<String>,
     #[serde(default)]
     pub expires_date: Option<i64>,
+    /// `PURCHASED` or `FAMILY_SHARED`, null when Apple did not say.
+    #[serde(default)]
+    pub ownership: Option<String>,
+    /// How it was given, when this person did not pay for it.
+    #[serde(default)]
+    pub granted: Option<String>,
+}
+
+impl LedgerEntitlement {
+    /// Whether this very person paid for it.
+    pub fn is_bought(&self) -> bool {
+        self.granted.is_none() && self.ownership.as_deref() == Some("PURCHASED")
+    }
 }
 
 /// True when the tenant's own entitlement is among the active ones. An entitlement of another app never counts.

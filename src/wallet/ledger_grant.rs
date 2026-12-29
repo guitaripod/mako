@@ -5,6 +5,7 @@ use super::target::is_midgar_id;
 use super::{links, pack_refund, purchase};
 use crate::credits::packs_for_app;
 use crate::error::AppError;
+use crate::guard::till;
 use crate::storekit::{check, pack_of_product, tenant_facts, tenant_of_product, Expected, LedgerTransaction, Refusal};
 
 /// Why the ledger's transaction is not credited. Every reason is final: the ledger is told so and does not retry.
@@ -102,6 +103,7 @@ pub async fn credit<D: D1Exec, W: WalletTransport>(
     };
 
     let credits = (pack.credits + pack.bonus_credits).max(0) as u32;
+    till::before_credit(db, &app_id, &buyer, transaction, credits).await?;
     let purchase_id = match purchase::record_pending(
         db,
         &app_id,
@@ -131,6 +133,10 @@ pub async fn credit<D: D1Exec, W: WalletTransport>(
         None if row.user_id == buyer => purchase::complete_locally(db, &purchase_id).await,
         None => return Ok(Outcome::Refused(Reason::Elsewhere)),
     };
+    if let Ok(true) = completed {
+        let paid = till::after_credit(db, Some(wallets), &app_id, &row.user_id, &transaction.transaction_id).await;
+        till::note_fault("a refunded pack's debt was not paid", paid);
+    }
     match completed {
         Ok(true) => Ok(Outcome::Credited { app_id, user_id: row.user_id, purchase_id, pack_id, credits, amount_usd_cents: row.amount_usd_cents }),
         Ok(false) => Ok(Outcome::Duplicate { purchase_id }),

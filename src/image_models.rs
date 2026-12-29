@@ -7,6 +7,7 @@ use worker::{D1Database, Request, Response, Result, RouteContext};
 use crate::auth;
 use crate::edits::{self, EditPricing, Tier};
 use crate::error::AppError;
+use crate::guard::policy::GuardPolicy;
 use crate::providers::needs::{Needs, Resolution, SHAPES};
 
 /// The most pictures one press makes.
@@ -20,9 +21,15 @@ pub async fn list(req: Request, ctx: RouteContext<()>) -> Result<Response> {
         Err(e) => return e.to_response(),
     };
     let quotes_sizes = quotes_sizes(&req);
+    let guard = match crate::guard::policy::load(&db, &auth.app_id).await {
+        Ok(tenant) => tenant.map(|tenant| tenant.guard),
+        Err(_) => return crate::guard::refusal::Refusal::Unavailable.to_response(chrono::Utc::now().timestamp()),
+    };
     match tiers(&db, &auth.app_id).await {
         Ok(tiers) => {
-            let models: Vec<Value> = tiers.iter().map(|tier| described(tier, quotes_sizes)).collect();
+            let is_shut = guard.as_ref().is_some_and(|guard| !guard.open);
+            let offered = if is_shut { &[][..] } else { &tiers[..] };
+            let models: Vec<Value> = offered.iter().map(|tier| guarded(described(tier, quotes_sizes), guard.as_ref())).collect();
             let mut response = Response::from_json(&json!({ "models": models }))?;
             response.headers_mut().set("Cache-Control", "private, max-age=3600")?;
             Ok(response)
@@ -50,6 +57,16 @@ async fn tiers(db: &D1Database, app_id: &str) -> std::result::Result<Vec<Tier>, 
         }
     }
     Ok(tiers)
+}
+
+/// What a guarded tenant's tier is told beside the rest: how many pictures it reads, and that nothing is shown before it
+/// has been looked at.
+fn guarded(mut model: Value, guard: Option<&GuardPolicy>) -> Value {
+    if let Some(guard) = guard {
+        model["references"] = json!(guard.inputs);
+        model["sketches"] = json!(false);
+    }
+    model
 }
 
 fn described(tier: &Tier, quotes_sizes: bool) -> Value {
@@ -142,6 +159,14 @@ mod tests {
         assert_eq!(resolution()["options"][2]["narrows"], json!({ "count": [1], "background": ["auto"] }));
         assert!(resolution()["options"][1].get("narrows").is_none());
         assert!(Needs::default().at(Resolution::FourK).check_size(1).is_ok());
+    }
+
+    #[test]
+    fn behind_the_guard_nothing_is_shown_before_it_is_finished() {
+        let tier = Tier { name: "max".into(), edits: 1, chain: parse_chain(r#"["gpt-image-2:high"]"#).unwrap(), free_chain: Vec::new() };
+        assert_eq!(guarded(described(&tier, true), None)["sketches"], true);
+        let behind = guarded(described(&tier, true), Some(&GuardPolicy::default()));
+        assert_eq!((&behind["sketches"], &behind["references"]), (&json!(false), &json!(6)));
     }
 
     #[test]

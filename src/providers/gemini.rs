@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use worker::{Env, Result, Fetch, Request as WorkerRequest, Method, Headers};
 use crate::error::AppError;
+use crate::guard::check::Reason;
 use crate::deployment::{DeploymentConfig, DeploymentMode};
 use super::route::Routing;
 use crate::handlers::chat::Provider;
@@ -25,6 +26,8 @@ pub const GEMINI_UNAVAILABLE: &str = "Gemini unavailable";
 enum ImageFailure {
     /// Google replied without an image, usually its safety filter on a photo of a person.
     Declined(String),
+    /// Google named a rule, and the tenant is guarded: that is the answer, from this model and for every other.
+    Refused(Reason),
     /// The call failed: Google's HTTP status, or none when no readable reply came back.
     Unavailable { status: Option<u16>, detail: String },
 }
@@ -35,6 +38,7 @@ impl ImageFailure {
     fn is_retriable(&self) -> bool {
         match self {
             Self::Declined(_) => true,
+            Self::Refused(_) => false,
             Self::Unavailable { status, .. } => matches!(status, None | Some(408) | Some(429) | Some(500..)),
         }
     }
@@ -44,8 +48,17 @@ impl ImageFailure {
         matches!(self, Self::Unavailable { status: Some(400 | 404), .. })
     }
 
+    /// The error a guarded tenant's request ends with: a decline is final there, with or without a reason.
+    fn into_strict_error(self) -> worker::Error {
+        match self {
+            Self::Declined(_) => AppError::Declined(Reason::Unclear.as_str().to_string()).into(),
+            other => other.into_error(),
+        }
+    }
+
     fn into_error(self) -> worker::Error {
         let message = match self {
+            Self::Refused(reason) => return AppError::Declined(reason.as_str().to_string()).into(),
             Self::Declined(diagnostics) => format!(
                 "No images returned by Gemini after {} attempts ({})",
                 MAX_IMAGE_ATTEMPTS, diagnostics
@@ -111,9 +124,63 @@ pub(crate) fn split_image_input(input: &str) -> std::result::Result<(String, Str
     Ok((mime.to_string(), payload.to_string()))
 }
 
+/// Google's four adjustable filters as a guarded tenant sets them. They are off unless asked for.
+const STRICT_FILTERS: [(&str, &str); 4] = [
+    ("sexually_explicit", "block_low_and_above"),
+    ("hate_speech", "block_medium_and_above"),
+    ("harassment", "block_medium_and_above"),
+    ("dangerous_content", "block_medium_and_above"),
+];
+
+/// How often one model is asked. A guarded tenant's is asked once more when it made nothing and named no rule, which
+/// happens to harmless photos of people, and never again after a rule was named.
+fn attempts(is_strict: bool) -> usize {
+    if is_strict { 2 } else { MAX_IMAGE_ATTEMPTS }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SafetySetting {
+    category: String,
+    threshold: String,
+}
+
+fn strict_settings() -> Vec<SafetySetting> {
+    STRICT_FILTERS
+        .iter()
+        .map(|(category, threshold)| SafetySetting {
+            category: format!("HARM_CATEGORY_{}", category.to_uppercase()),
+            threshold: threshold.to_uppercase(),
+        })
+        .collect()
+}
+
+/// The rule behind one of Google's words for an ending, or none for one that names no rule.
+fn rule_of(ending: &str) -> Option<Reason> {
+    match ending {
+        "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "JAILBREAK" => Some(Reason::Provider),
+        "RECITATION" | "IMAGE_RECITATION" => Some(Reason::Copy),
+        _ => None,
+    }
+}
+
+/// The rule an answer without a picture names, in the prompt's verdict or in the way a candidate ended.
+fn named_rule(response: &GeminiResponse) -> Option<Reason> {
+    let blocked = response.prompt_feedback.as_ref().and_then(|feedback| feedback.block_reason.as_deref()).or(response.block_reason.as_deref());
+    let ended = response.candidates.iter().filter_map(|candidate| candidate.finish_reason.as_deref());
+    blocked.into_iter().chain(ended).find_map(rule_of)
+}
+
+/// The rule the interactions endpoint names in an error, which it answers with instead of an ending.
+fn rule_in_error(body: &str) -> Option<Reason> {
+    let error: serde_json::Value = serde_json::from_str(body).ok()?;
+    rule_of(&error.get("error")?.get("code")?.as_str()?.to_uppercase())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GeminiRequest {
     contents: Vec<GeminiContent>,
+    #[serde(rename = "safetySettings", default, skip_serializing_if = "Vec::is_empty")]
+    safety_settings: Vec<SafetySetting>,
     #[serde(rename = "generationConfig", skip_serializing_if = "Option::is_none")]
     generation_config: Option<GenerationConfig>,
 }
@@ -207,6 +274,8 @@ struct GeminiResponse {
     candidates: Vec<GeminiCandidate>,
     #[serde(rename = "promptFeedback", default)]
     prompt_feedback: Option<PromptFeedback>,
+    #[serde(rename = "blockReason", default)]
+    block_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,15 +299,14 @@ pub struct GeminiProvider {
 }
 
 impl GeminiProvider {
-    pub fn new(env: &Env, model: GeminiImageModel, routing: Routing) -> Result<Self> {
+    pub fn new(env: &Env, model: GeminiImageModel, routing: Routing, app_id: Option<&str>) -> Result<Self> {
         let deployment_config = DeploymentConfig::from_env(env)
             .map_err(|e| worker::Error::from(AppError::InternalError(format!("Deployment config error: {:?}", e))))?;
 
         let api_key = match deployment_config.mode {
             DeploymentMode::Official => {
-                env.secret("GEMINI_API_KEY")
-                    .map_err(|_| worker::Error::RustError("GEMINI_API_KEY not configured".to_string()))?
-                    .to_string()
+                crate::tenant::secret_for(env, "GEMINI_API_KEY", app_id)
+                    .ok_or_else(|| worker::Error::RustError("GEMINI_API_KEY not configured".to_string()))?
             }
             DeploymentMode::SelfHosted => {
                 return Err(worker::Error::RustError("Self-hosted Gemini not supported yet".to_string()));
@@ -285,7 +353,7 @@ impl GeminiProvider {
         let mut response = self.send(model, "generateContent", request_body).await
             .map_err(|e| ImageFailure::Unavailable { status: None, detail: format!("{:?}", e) })?;
 
-        if let Some(failure) = failure_of(&mut response).await {
+        if let Some(failure) = failure_of(&mut response, !request_body.safety_settings.is_empty()).await {
             return Err(failure);
         }
         Lifted::read(response).await
@@ -301,11 +369,11 @@ impl GeminiProvider {
         }
         let mut response = self.send(model, "streamGenerateContent?alt=sse", &request_body).await
             .map_err(|e| lost(format!("{:?}", e)))?;
-        if let Some(failure) = failure_of(&mut response).await {
+        if let Some(failure) = failure_of(&mut response, !request_body.safety_settings.is_empty()).await {
             return Err(failure);
         }
         let stream = response.stream().map_err(|e| lost(format!("{:?}", e)))?;
-        let mut whole = GeminiResponse { candidates: Vec::new(), prompt_feedback: None };
+        let mut whole = GeminiResponse { candidates: Vec::new(), prompt_feedback: None, block_reason: None };
         let mut sketches = 0;
         watch::read_events(stream, |event| {
             let Ok(mut piece) = serde_json::from_slice::<GeminiResponse>(watch::parts(&event).1) else { return false };
@@ -315,6 +383,7 @@ impl GeminiProvider {
             }
             whole.candidates.append(&mut piece.candidates);
             whole.prompt_feedback = piece.prompt_feedback.or(whole.prompt_feedback.take());
+            whole.block_reason = piece.block_reason.or(whole.block_reason.take());
             false
         })
         .await
@@ -337,11 +406,12 @@ impl GeminiProvider {
             .with_headers(headers)
             .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body.to_string())));
         let mut failure = ImageFailure::Declined("no response".to_string());
-        for attempt in 1..=MAX_IMAGE_ATTEMPTS {
+        let most = attempts(request.is_strict);
+        for attempt in 1..=most {
             let sent = Fetch::Request(WorkerRequest::new_with_init(super::route::GEMINI_INTERACTIONS_URL, &init)?).send().await;
             failure = match sent {
                 Err(e) => ImageFailure::Unavailable { status: None, detail: format!("{:?}", e) },
-                Ok(mut response) => match failure_of(&mut response).await {
+                Ok(mut response) => match failure_of(&mut response, request.is_strict).await {
                     Some(failure) => failure,
                     None => {
                         let (answer, lifted) = Lifted::read::<InteractionAnswer>(response).await
@@ -354,12 +424,12 @@ impl GeminiProvider {
                     }
                 },
             };
-            worker::console_log!("Gemini interaction gave no image (attempt {}/{}): {:?}", attempt, MAX_IMAGE_ATTEMPTS, failure);
+            worker::console_log!("Gemini interaction gave no image (attempt {}/{}): {:?}", attempt, most, failure);
             if !failure.is_retriable() {
                 break;
             }
         }
-        Err(failure.into_error())
+        Err(if request.is_strict { failure.into_strict_error() } else { failure.into_error() })
     }
 
     /// The images and the model that made them.
@@ -369,9 +439,11 @@ impl GeminiProvider {
         aspect_ratio: Option<&str>,
         resolution: Resolution,
         watcher: Option<&Watcher>,
+        is_strict: bool,
     ) -> Result<(Vec<ImageBytes>, &'static str)> {
         let request_body = GeminiRequest {
             contents: vec![GeminiContent { parts }],
+            safety_settings: if is_strict { strict_settings() } else { Vec::new() },
             generation_config: Self::image_generation_config(aspect_ratio, resolution),
         };
 
@@ -383,6 +455,7 @@ impl GeminiProvider {
                     worker::console_log!("Gemini {} refused the request, trying the next model: {:?}", model, refused);
                     failure = refused;
                 }
+                Err(other) if is_strict => return Err(other.into_strict_error()),
                 Err(other) => return Err(other.into_error()),
             }
         }
@@ -391,8 +464,10 @@ impl GeminiProvider {
 
     /// Asks one model up to `MAX_IMAGE_ATTEMPTS` times, stopping early on a failure a retry cannot fix.
     async fn images_from(&self, model: &str, request_body: &GeminiRequest, watcher: Option<&Watcher>) -> std::result::Result<Vec<ImageBytes>, ImageFailure> {
+        let is_strict = !request_body.safety_settings.is_empty();
+        let most = attempts(is_strict);
         let mut failure = ImageFailure::Declined("no response".to_string());
-        for attempt in 1..=MAX_IMAGE_ATTEMPTS {
+        for attempt in 1..=most {
             let answer = match watcher.filter(|_| attempt == 1) {
                 Some(watcher) => match self.call_watched(model, request_body, watcher).await {
                     Err(refused) if refused.model_refused() => self.call_gemini_api(model, request_body).await,
@@ -406,13 +481,16 @@ impl GeminiProvider {
                     if !images.is_empty() {
                         return Ok(images);
                     }
-                    ImageFailure::Declined(Self::diagnose(&response))
+                    match named_rule(&response).filter(|_| is_strict) {
+                        Some(rule) => ImageFailure::Refused(rule),
+                        None => ImageFailure::Declined(Self::diagnose(&response)),
+                    }
                 }
                 Err(call) => call,
             };
             worker::console_log!(
                 "Gemini {} gave no image (attempt {}/{}): {:?}",
-                model, attempt, MAX_IMAGE_ATTEMPTS, failure
+                model, attempt, most, failure
             );
             if !failure.is_retriable() {
                 break;
@@ -455,12 +533,15 @@ impl GeminiProvider {
 }
 
 /// Why Google answered with an error, or None when it did not.
-async fn failure_of(response: &mut worker::Response) -> Option<ImageFailure> {
+async fn failure_of(response: &mut worker::Response, is_strict: bool) -> Option<ImageFailure> {
     let status = response.status_code();
     if status < 400 {
         return None;
     }
     let error_text = response.text().await.unwrap_or_default();
+    if let Some(rule) = rule_in_error(&error_text).filter(|_| is_strict) {
+        return Some(ImageFailure::Refused(rule));
+    }
     Some(ImageFailure::Unavailable { status: Some(status), detail: crate::redact::provider_error_summary(status, &error_text) })
 }
 
@@ -488,6 +569,7 @@ struct Interaction<'a> {
     is_cutout: bool,
     aspect_ratio: Option<&'static str>,
     resolution: Resolution,
+    is_strict: bool,
 }
 
 impl Interaction<'_> {
@@ -517,7 +599,12 @@ impl Interaction<'_> {
         if let Some(ratio) = self.aspect_ratio.filter(|_| self.region.is_none()) {
             format["aspect_ratio"] = ratio.into();
         }
-        Ok(serde_json::json!({ "model": model, "store": false, "input": input, "response_format": format }))
+        let mut body = serde_json::json!({ "model": model, "store": false, "input": input, "response_format": format });
+        if self.is_strict {
+            let filters = STRICT_FILTERS.iter().map(|(category, threshold)| serde_json::json!({ "type": category, "threshold": threshold }));
+            body["safety_settings"] = filters.collect();
+        }
+        Ok(body)
     }
 }
 
@@ -560,6 +647,7 @@ impl InteractionAnswer {
 impl ImageProvider for GeminiProvider {
     async fn generate_image(&self, request: &UnifiedImageRequest, watcher: Option<&Watcher>) -> Result<ProviderResponse> {
         let n = request.n.unwrap_or(1);
+        let is_strict = request.strict.is_some();
         let mut all_images = Vec::new();
         let mut all_prompts = Vec::new();
         let mut served_by = None;
@@ -568,10 +656,10 @@ impl ImageProvider for GeminiProvider {
         let needs = Needs::new(request.background.as_deref(), None);
         for _ in 0..n {
             let (images, model) = if needs.cutout && self.model == GeminiImageModel::NanoBanana3 {
-                self.interact(&Interaction { prompt: &request.prompt, images: &[], region: None, is_cutout: true, aspect_ratio, resolution: request.resolution }).await?
+                self.interact(&Interaction { prompt: &request.prompt, images: &[], region: None, is_cutout: true, aspect_ratio, resolution: request.resolution, is_strict }).await?
             } else {
                 let parts = vec![GeminiPart::Text { text: request.prompt.clone() }];
-                self.generate_images(parts, aspect_ratio, request.resolution, watched(watcher, n, request.resolution)).await?
+                self.generate_images(parts, aspect_ratio, request.resolution, watched(watcher, n, request.resolution), is_strict).await?
             };
             served_by = Some(model.to_string());
             for image in images {
@@ -604,6 +692,7 @@ impl ImageProvider for GeminiProvider {
         }
 
         let n = request.n.unwrap_or(1);
+        let is_strict = request.strict.is_some();
         let mut all_images = Vec::new();
         let mut all_prompts = Vec::new();
         let mut served_by = None;
@@ -615,9 +704,9 @@ impl ImageProvider for GeminiProvider {
 
         for _ in 0..n {
             let (images, model) = if (is_cutout || region.is_some()) && self.model == GeminiImageModel::NanoBanana3 {
-                self.interact(&Interaction { prompt: &request.prompt, images: &request.image, region, is_cutout, aspect_ratio, resolution: request.resolution }).await?
+                self.interact(&Interaction { prompt: &request.prompt, images: &request.image, region, is_cutout, aspect_ratio, resolution: request.resolution, is_strict }).await?
             } else {
-                self.generate_images(parts.clone(), aspect_ratio, request.resolution, watched(watcher, n, request.resolution)).await?
+                self.generate_images(parts.clone(), aspect_ratio, request.resolution, watched(watcher, n, request.resolution), is_strict).await?
             };
             served_by = Some(model.to_string());
             for image in images {
@@ -739,6 +828,49 @@ mod tests {
     }
 
     #[test]
+    fn a_guarded_tenant_turns_every_filter_on_and_nobody_else_sends_a_word_of_it() {
+        let body = |is_strict| {
+            serde_json::to_value(GeminiRequest {
+                contents: vec![],
+                safety_settings: if is_strict { strict_settings() } else { Vec::new() },
+                generation_config: None,
+            })
+            .unwrap()
+        };
+        assert!(body(false).get("safetySettings").is_none());
+        let sent = body(true);
+        assert_eq!(sent["safetySettings"].as_array().unwrap().len(), 4);
+        assert_eq!(sent["safetySettings"][0], serde_json::json!({"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_LOW_AND_ABOVE"}));
+        let ask = Interaction { prompt: "a hat", images: &[], region: None, is_cutout: true, aspect_ratio: None, resolution: Resolution::OneK, is_strict: true };
+        assert_eq!(ask.body("m").unwrap()["safety_settings"][0], serde_json::json!({"type": "sexually_explicit", "threshold": "block_low_and_above"}));
+    }
+
+    #[test]
+    fn a_named_rule_is_read_wherever_google_writes_it() {
+        let rule = |body: &str| named_rule(&serde_json::from_str::<GeminiResponse>(body).unwrap());
+        assert_eq!(rule(r#"{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"#), Some(Reason::Provider));
+        assert_eq!(rule(r#"{"blockReason":"SAFETY"}"#), Some(Reason::Provider));
+        assert_eq!(rule(r#"{"candidates":[{"finishReason":"IMAGE_SAFETY"}]}"#), Some(Reason::Provider));
+        assert_eq!(rule(r#"{"candidates":[{"finishReason":"IMAGE_RECITATION"}]}"#), Some(Reason::Copy));
+        for unnamed in ["STOP", "NO_IMAGE", "IMAGE_OTHER", "OTHER", "MAX_TOKENS"] {
+            assert_eq!(rule(&format!(r#"{{"candidates":[{{"finishReason":"{unnamed}"}}]}}"#)), None, "{unnamed}");
+        }
+        assert_eq!(rule_in_error(r#"{"error":{"code":"prohibited_content","message":"x"}}"#), Some(Reason::Provider));
+        assert_eq!(rule_in_error(r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#), None);
+        assert_eq!(rule_in_error("upstream"), None);
+    }
+
+    #[test]
+    fn a_refusal_ends_a_guarded_request_and_a_quiet_one_is_tried_once_more() {
+        let refused = ImageFailure::Refused(Reason::Provider);
+        assert!(!refused.is_retriable() && !refused.model_refused());
+        assert_eq!(refused.into_strict_error().to_string(), "AppError::Declined::provider");
+        assert_eq!((attempts(true), attempts(false)), (2, 3));
+        assert_eq!(ImageFailure::Declined("x".into()).into_strict_error().to_string(), "AppError::Declined::unclear");
+        assert!(unavailable(Some(503)).into_strict_error().to_string().contains(GEMINI_UNAVAILABLE));
+    }
+
+    #[test]
     fn a_failed_call_reads_as_unavailable_and_a_decline_keeps_its_no_image_text() {
         let failed = format!("{:?}", unavailable(Some(402)).into_error());
         assert!(failed.contains("Gemini unavailable (") && !failed.contains("No images returned by Gemini"));
@@ -801,7 +933,7 @@ mod tests {
     #[test]
     fn a_painted_region_is_sent_as_a_mask_of_the_first_photo_and_nothing_is_kept() {
         let images = vec!["data:image/jpeg;base64,PHOTO".to_string(), "data:image/png;base64,HAT".to_string()];
-        let ask = Interaction { prompt: "a hat", images: &images, region: Some("data:image/png;base64,MASK"), is_cutout: false, aspect_ratio: Some("1:1"), resolution: Resolution::OneK };
+        let ask = Interaction { prompt: "a hat", images: &images, region: Some("data:image/png;base64,MASK"), is_cutout: false, aspect_ratio: Some("1:1"), resolution: Resolution::OneK, is_strict: false };
         let body = ask.body("gemini-nano-banana-3").unwrap();
         assert_eq!(body["store"], false);
         assert_eq!(body["input"][0]["annotations"][0]["reference_type"], "base_image");
@@ -811,7 +943,7 @@ mod tests {
         assert_eq!(body["input"][3]["text"], "a hat");
         assert!(body["response_format"].get("aspect_ratio").is_none());
         assert_eq!(body["response_format"]["image_size"], "1K");
-        let cutout = Interaction { prompt: "a fox", images: &[], region: None, is_cutout: true, aspect_ratio: Some("1:1"), resolution: Resolution::TwoK };
+        let cutout = Interaction { prompt: "a fox", images: &[], region: None, is_cutout: true, aspect_ratio: Some("1:1"), resolution: Resolution::TwoK, is_strict: false };
         let body = cutout.body("gemini-nano-banana-3").unwrap();
         assert_eq!(body["response_format"], serde_json::json!({"type":"image","image_size":"2K","background":"transparent","mime_type":"image/png","aspect_ratio":"1:1"}));
     }

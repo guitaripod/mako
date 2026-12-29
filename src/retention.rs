@@ -205,9 +205,9 @@ mod tests {
     }
 
     #[test]
-    fn no_tenant_is_opted_in_by_the_migration() {
+    fn only_the_tenant_that_promises_a_day_is_opted_in_by_the_migrations() {
         let db = LocalD1::migrated();
-        assert_eq!(db.int("SELECT COUNT(*) FROM apps WHERE purge_expired_images != 0", &[]), 0);
+        assert_eq!(db.int("SELECT COUNT(*) FROM apps WHERE purge_expired_images != 0 AND app_id != 'tailscode'", &[]), 0);
         assert_eq!(db.int("SELECT purge_expired_images FROM apps WHERE app_id = 'pixie'", &[]), 0);
     }
 

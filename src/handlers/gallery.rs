@@ -335,6 +335,14 @@ pub async fn delete_image(req: Request, ctx: RouteContext<()>) -> Result<Respons
 
 /// Toggle whether one of the caller's own images appears in the public gallery
 /// feed, without deleting it. Owner-scoped; 404 if missing or not owned.
+/// Refuses to show pictures to others where the tenant's guard keeps them to their maker.
+async fn refuse_showing(db: &worker::D1Database, app_id: &str) -> std::result::Result<(), AppError> {
+    match crate::guard::policy::load(db, app_id).await? {
+        Some(tenant) if !tenant.guard.public => Err(AppError::BadRequest("Pictures in this app are only for who made them".to_string())),
+        _ => Ok(()),
+    }
+}
+
 pub async fn set_image_visibility(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
     let image_id = ctx.param("image_id")
         .ok_or_else(|| AppError::BadRequest("Missing image_id parameter".to_string()))?
@@ -354,6 +362,11 @@ pub async fn set_image_visibility(mut req: Request, ctx: RouteContext<()>) -> Re
         Ok(b) => b,
         Err(e) => return AppError::BadRequest(format!("Invalid request body: {}", e)).to_response(),
     };
+    if body.is_public {
+        if let Err(e) = refuse_showing(&db, &auth.app_id).await {
+            return e.to_response();
+        }
+    }
     let is_public: i32 = if body.is_public { 1 } else { 0 };
 
     let current = db
@@ -412,6 +425,11 @@ pub async fn set_all_visibility(mut req: Request, ctx: RouteContext<()>) -> Resu
         Ok(b) => b,
         Err(e) => return AppError::BadRequest(format!("Invalid request body: {}", e)).to_response(),
     };
+    if body.is_public {
+        if let Err(e) = refuse_showing(&db, &auth.app_id).await {
+            return e.to_response();
+        }
+    }
     let is_public: i32 = if body.is_public { 1 } else { 0 };
 
     let to_retire = if body.is_public {

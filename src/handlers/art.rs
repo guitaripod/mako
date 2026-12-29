@@ -110,6 +110,7 @@ async fn run(
         Err(e) => return AppError::from(e).to_response(),
     };
     let unified = UnifiedImageRequest {
+        strict: None,
         prompt: prompt.clone(),
         model: ART_MODEL.to_string(),
         n: Some(request.n),

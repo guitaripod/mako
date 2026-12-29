@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use worker::{Env, Request, Response, Result, RouteContext};
 
 use crate::error::AppError;
+use crate::guard::{people, till};
 use crate::internal;
 use crate::storekit::LedgerTransaction;
 use crate::wallet::client::DoWallets;
@@ -96,9 +97,40 @@ async fn refund_inner(req: &mut Request, env: &Env) -> std::result::Result<Value
     }
     let db = env.d1("DB")?;
     let wallets = DoWallets(env.durable_object("WALLET").map_err(|_| AppError::WalletUnavailable)?);
+    if transaction.kind != crate::storekit::CONSUMABLE {
+        return Ok(match till::once_refunded(&db, Some(&wallets), &transaction.original_transaction_id).await? {
+            Some(taken) => json!({ "ok": true, "status": "reversed", "taken": taken }),
+            None => refund_answer(&RefundOutcome::Refused(RefundReason::NotConsumable)),
+        });
+    }
     let outcome = ledger_refund::reverse(&db, &wallets, &transaction).await?;
     log::info(&format!("ledger_refund tx={} {}", transaction.transaction_id, refund_answer(&outcome)["status"]));
     Ok(refund_answer(&outcome))
+}
+
+/// `POST /internal/wallet/consumption`: Apple asks what became of a pack somebody wants their money back for, and the
+/// ledger asks here. The same secret and flag as the two above. `told` is false where Apple is to be told nothing.
+pub async fn consumption(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+    match consumption_inner(&mut req, &ctx.env).await {
+        Ok(body) => Response::from_json(&body),
+        Err(error) => error.to_response(),
+    }
+}
+
+async fn consumption_inner(req: &mut Request, env: &Env) -> std::result::Result<Value, AppError> {
+    internal::require(req, env, internal::GRANT_SECRET)?;
+    if !ledger_grants_on(env) {
+        return Err(AppError::NotFound("No such route.".to_string()));
+    }
+    let transaction: LedgerTransaction =
+        req.json().await.map_err(|_| AppError::BadRequest("The body is not a verified transaction.".to_string()))?;
+    let db = env.d1("DB")?;
+    let wallets = wallets_of(env)?;
+    let used = till::used_of(&db, Some(&wallets).filter(|_| link::enabled(env)), &transaction).await?;
+    Ok(match used {
+        Some(used) => json!({ "ok": true, "told": true, "used": used.share, "sampled": used.sampled }),
+        None => json!({ "ok": true, "told": false }),
+    })
 }
 
 /// The body of `POST /internal/wallet/erase_all`.
@@ -135,6 +167,7 @@ async fn erase_all_inner(req: &mut Request, env: &Env) -> std::result::Result<Va
     let body: EraseAllRequest = req.json().await.map_err(|_| AppError::BadRequest("The body must be {\"id\": \"<midgar id>\"}.".to_string()))?;
     let Some(id) = midgar_id_of(&body.id) else { return Ok(json!({ "ok": true, "status": "ignored" })) };
     let db = env.d1("DB")?;
+    people::erase(&db, &id).await?;
     Ok(match lifecycle::erase_all(&db, &wallets_of(env)?, &id).await? {
         Erasure::Erased { entries, links } => json!({ "ok": true, "status": "erased", "entries": entries, "links": links }),
         Erasure::NoWallet => json!({ "ok": true, "status": "no_wallet" }),
@@ -168,7 +201,14 @@ async fn merge_inner(req: &mut Request, env: &Env) -> std::result::Result<Value,
         return Ok(json!({ "ok": true, "status": "ignored" }));
     };
     let db = env.d1("DB")?;
-    Ok(match lifecycle::merge(&db, &wallets_of(env)?, &from, &to).await? {
+    let merged = lifecycle::merge(&db, &wallets_of(env)?, &from, &to).await?;
+    match &merged {
+        Merged::Moved { target, .. } => people::merge(&db, &from, target).await?,
+        Merged::NoWallet => people::merge(&db, &from, &to).await?,
+        Merged::Discarded => people::erase(&db, &from).await?,
+        Merged::Same => {}
+    }
+    Ok(match merged {
         Merged::Moved { tenants, credits, .. } => json!({ "ok": true, "status": "merged", "tenants": tenants, "credits": credits }),
         Merged::NoWallet => json!({ "ok": true, "status": "no_wallet" }),
         Merged::Discarded => json!({ "ok": true, "status": "discarded" }),

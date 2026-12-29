@@ -18,6 +18,7 @@ mod providers;
 mod privacy;
 mod chat_alias;
 mod edits;
+mod guard;
 mod purchases;
 mod storekit;
 mod playstore;
@@ -35,6 +36,9 @@ mod daily;
 mod midgar_token;
 mod returning;
 mod device_bits;
+#[cfg(not(target_os = "windows"))]
+mod device_check;
+mod app_attest;
 mod region;
 mod watch;
 mod image_models;
@@ -61,6 +65,7 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     if let Ok(db) = env.d1("DB") {
         ledgers::Ledgers::new(&env, &db).run_wallet_cron().await;
         handlers::playstore::run_cron(&env, &db).await;
+        guard::door::run_cron(&env, &db).await;
         retention::run_scheduled(&env, &db).await;
         match returning::forget_expired(&db, chrono::Utc::now()).await {
             Ok(n) if n > 0 => console_log!("forgot {} returning identities older than a year", n),
@@ -147,6 +152,10 @@ Privacy Policy: /privacy-policy"#)
         .post_async("/v1/images/generations", images::handle_generation)
         .post_async("/v1/images/edits", images::handle_edit)
         .get_async("/v1/images/models", image_models::list)
+        .post_async("/v1/pictures/consent", guard::door::consent)
+        .delete_async("/v1/pictures/consent", guard::door::consent)
+        .get_async("/v1/pictures/:key", guard::door::collect)
+        .delete_async("/v1/pictures/:key", guard::door::forget)
         .get_async("/v1/images", gallery::list_images)
         .put_async("/v1/images/visibility", gallery::set_all_visibility)
         .get_async("/v1/images/user/:user_id", gallery::list_user_images)
@@ -198,9 +207,11 @@ Privacy Policy: /privacy-policy"#)
         .get_async("/v1/admin/users", handlers::credits::admin_search_users)
         .post_async("/internal/wallet/grant", handlers::wallet_internal::grant)
         .post_async("/internal/wallet/refund", handlers::wallet_internal::refund)
+        .post_async("/internal/wallet/consumption", handlers::wallet_internal::consumption)
         .post_async("/internal/wallet/erase_all", handlers::wallet_internal::erase_all)
         .post_async("/internal/wallet/merge", handlers::wallet_internal::merge)
         .post_async("/internal/messages", handlers::internal_messages::answer)
+        .post_async("/internal/guard/check", guard::door::check_only)
         .run(req, env)
         .await
 }

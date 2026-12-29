@@ -3,6 +3,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use worker::{Env, Result};
 use crate::chat_alias::{sample_for_schema, AliasConfig, Reply, ReplyError, Turn};
 use crate::error::AppError;
+use crate::guard::check::Scores;
 use crate::models::{ImageUsage, InputTokenDetails};
 use crate::watch::Watcher;
 use crate::providers::{
@@ -15,6 +16,61 @@ const ONE_PIXEL_PNG: &str =
 pub const TRUNCATE_MARKER: &str = "MOCK_TRUNCATE";
 pub const NO_IMAGE_MARKER: &str = "MOCK_NO_IMAGE";
 const MOCK_IMAGE_CREDITS: u32 = 21;
+
+/// Words that make the stand-in for the check find something, or not answer, before a picture is painted.
+pub const BAD_WORDS_MARKER: &str = "MOCK_BAD_WORDS";
+pub const UNSURE_WORDS_MARKER: &str = "MOCK_UNSURE_WORDS";
+pub const CHILD_MARKER: &str = "MOCK_CHILD";
+pub const CHECK_DOWN_MARKER: &str = "MOCK_CHECK_DOWN";
+
+/// Words that travel in the painted picture's own bytes, where the check finds them after.
+pub const BAD_PICTURE_MARKER: &str = "MOCK_BAD_PICTURE";
+pub const AFTER_DOWN_MARKER: &str = "MOCK_AFTER_DOWN";
+
+/// Words that make the stand-in model decline, be out of reach or take its time.
+pub const DECLINED_MARKER: &str = "MOCK_DECLINED";
+pub const PAINTER_DOWN_MARKER: &str = "MOCK_PAINTER_DOWN";
+pub const SLOW_MARKER: &str = "MOCK_SLOW";
+const SLOW: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What the stand-in for the check says of words.
+pub fn scores_of_words(words: &str) -> std::result::Result<Scores, AppError> {
+    if words.contains(CHECK_DOWN_MARKER) {
+        return Err(AppError::InternalError("the check is out of reach (mock)".to_string()));
+    }
+    let sexual = if words.contains(BAD_WORDS_MARKER) || words.contains(CHILD_MARKER) {
+        0.97
+    } else if words.contains(UNSURE_WORDS_MARKER) {
+        0.5
+    } else {
+        0.01
+    };
+    let minors = if words.contains(CHILD_MARKER) { 0.95 } else { 0.0 };
+    Ok(Scores::from([("sexual".to_string(), sexual), ("sexual/minors".to_string(), minors)]))
+}
+
+/// What the stand-in for the check says of a picture's bytes.
+pub fn scores_of_picture(bytes: &[u8]) -> std::result::Result<Scores, AppError> {
+    let carries = |marker: &str| memchr::memmem::find(bytes, marker.as_bytes()).is_some();
+    if carries(AFTER_DOWN_MARKER) {
+        return Err(AppError::InternalError("the check is out of reach (mock)".to_string()));
+    }
+    Ok(Scores::from([("sexual".to_string(), if carries(BAD_PICTURE_MARKER) { 0.96 } else { 0.01 })]))
+}
+
+/// What a guarded request's words make the stand-in model do before it paints.
+async fn act_out(prompt: &str) -> std::result::Result<(), AppError> {
+    if prompt.contains(SLOW_MARKER) {
+        worker::Delay::from(SLOW).await;
+    }
+    if prompt.contains(DECLINED_MARKER) {
+        return Err(AppError::Declined("provider".to_string()));
+    }
+    if prompt.contains(PAINTER_DOWN_MARKER) {
+        return Err(AppError::InternalError("Gemini unavailable (mock)".to_string()));
+    }
+    Ok(())
+}
 
 /// Mock providers answer instead of the real ones only outside production and
 /// only when `MOCK_PROVIDERS=1` is set (in `.dev.vars`, never in `wrangler.toml`).
@@ -53,10 +109,13 @@ pub fn alias_reply(cfg: &AliasConfig, turns: &[Turn]) -> std::result::Result<Rep
 
 pub struct MockImageProvider;
 
-/// As many one-pixel pictures as were asked for.
-fn pictures(asked: Option<u8>) -> ProviderResponse {
+/// As many one-pixel pictures as were asked for, with the markers of the words that belong in a picture behind their end.
+fn pictures(asked: Option<u8>, prompt: &str) -> ProviderResponse {
     let count = asked.unwrap_or(1) as usize;
-    let data = BASE64.decode(ONE_PIXEL_PNG).unwrap_or_default();
+    let mut data = BASE64.decode(ONE_PIXEL_PNG).unwrap_or_default();
+    for marker in [BAD_PICTURE_MARKER, AFTER_DOWN_MARKER].into_iter().filter(|marker| prompt.contains(marker)) {
+        data.extend_from_slice(marker.as_bytes());
+    }
     ProviderResponse {
         images: (0..count).map(|_| ImageBytes { data: data.clone(), format: "png".to_string() }).collect(),
         usage: Some(ImageUsage {
@@ -76,14 +135,16 @@ impl ImageProvider for MockImageProvider {
         if request.prompt.contains(NO_IMAGE_MARKER) {
             return Err(AppError::InternalError("No images returned by Gemini after 3 attempts (mock)".to_string()).into());
         }
+        act_out(&request.prompt).await?;
         if let Some(watcher) = watcher {
             watcher.sketch(ONE_PIXEL_PNG, 0);
         }
-        Ok(pictures(request.n))
+        Ok(pictures(request.n, &request.prompt))
     }
 
     async fn edit_image(&self, request: &UnifiedEditRequest, _watcher: Option<&Watcher>) -> Result<ProviderResponse> {
-        Ok(pictures(request.n))
+        act_out(&request.prompt).await?;
+        Ok(pictures(request.n, &request.prompt))
     }
 
     fn estimate_cost(&self, request: &UnifiedImageRequest) -> CostEstimate {
@@ -165,6 +226,17 @@ mod tests {
     fn the_truncate_marker_simulates_a_cut_off_reply() {
         let turns = vec![Turn { role: Role::User, content: format!("please {}", TRUNCATE_MARKER) }];
         assert_eq!(alias_reply(&cfg(None), &turns), Err(ReplyError::Truncated));
+    }
+
+    #[test]
+    fn what_words_ask_of_the_stand_ins_reaches_the_check() {
+        assert!(scores_of_words(BAD_WORDS_MARKER).unwrap()["sexual"] > 0.9);
+        assert!(scores_of_words(CHILD_MARKER).unwrap()["sexual/minors"] > 0.9);
+        assert!(scores_of_words(CHECK_DOWN_MARKER).is_err());
+        let painted = |prompt: &str| scores_of_picture(&pictures(Some(1), prompt).images[0].data);
+        assert!(painted("a harbour").unwrap()["sexual"] < 0.1);
+        assert!(painted(BAD_PICTURE_MARKER).unwrap()["sexual"] > 0.9);
+        assert!(painted(AFTER_DOWN_MARKER).is_err());
     }
 
     #[test]

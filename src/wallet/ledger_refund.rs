@@ -8,6 +8,7 @@ use super::pack_refund::{CreditedPurchase, Reverser, Settlement, Step};
 use super::{links, log, pack_refund, purchase};
 use crate::credits::packs_for_app;
 use crate::error::AppError;
+use crate::guard::till;
 use crate::ledgers::Account;
 use crate::storekit::{made_in_tenant, pack_of_product, tenant_facts, tenant_of_product, LedgerTransaction, CONSUMABLE};
 
@@ -78,7 +79,15 @@ pub async fn reverse<D: D1Exec, W: WalletTransport>(db: &D, wallets: &W, transac
         return Ok(Outcome::Refused(Reason::UnknownPack));
     }
     let reverser = LedgerReverser { db, wallets: Some(wallets), app_id: &app_id, transaction_id: &transaction.transaction_id };
-    settle(db, &app_id, &transaction.transaction_id, &reverser).await
+    let outcome = settle(db, &app_id, &transaction.transaction_id, &reverser).await?;
+    if let Outcome::Reversed { purchase_id, credits, taken } = &outcome {
+        if let Some(row) = purchase::read(db, purchase_id).await? {
+            let now = chrono::Utc::now().timestamp();
+            let owed = till::after_refund(db, transaction, &app_id, &row.user_id, *credits, *taken, now).await;
+            till::note_fault("what a refunded pack still owes was not written down", owed);
+        }
+    }
+    Ok(outcome)
 }
 
 /// Takes back the credits of the pack a voided Google Play order bought (`payment_id` is `gp:<orderId>`), once, down to

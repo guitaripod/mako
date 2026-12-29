@@ -27,9 +27,11 @@ impl ChainProvider {
     }
 }
 
-/// Whether a failed link hands the request to the next one: everything but a bad request does.
+/// Whether a failed link hands the request to the next one: everything does but a bad request and a guarded tenant's
+/// refusal.
 fn falls_through(error: &worker::Error) -> bool {
-    !error.to_string().contains("AppError::BadRequest::")
+    let error = error.to_string();
+    !error.contains("AppError::BadRequest::") && !error.contains("AppError::Declined::")
 }
 
 /// Which error a chain that failed everywhere answers with: a decline anywhere says more about the request than an
@@ -117,6 +119,9 @@ mod tests {
         assert!(falls_through(&worker::Error::RustError("fetch failed".into())));
         assert!(!falls_through(&error(AppError::BadRequest("Your request was rejected by OpenAI's content policy.".into()))));
         assert!(!falls_through(&error(AppError::BadRequest("Invalid base64 image data".into()))));
+        for reason in ["provider", "copy", "unclear"] {
+            assert!(!falls_through(&error(AppError::Declined(reason.into()))), "{reason}");
+        }
     }
 
     #[test]
