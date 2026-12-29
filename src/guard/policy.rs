@@ -87,6 +87,13 @@ impl Default for Welcome {
     }
 }
 
+impl Welcome {
+    /// Whether somebody new gets nothing at all, so there is nothing to decide about them.
+    pub fn is_nothing(&self) -> bool {
+        self.pictures == 0 && self.max == 0
+    }
+}
+
 impl Default for Strikes {
     fn default() -> Self {
         Self { clear_a_day: 3, any_a_day: 10, clear_a_month: 10 }
@@ -330,7 +337,7 @@ mod tests {
     fn the_migration_guards_tailscode_and_leaves_every_other_tenant_as_it_was() {
         let db = LocalD1::migrated();
         let tailscode = block_on(load(&db, "tailscode")).unwrap().unwrap();
-        assert_eq!((tailscode.guard.consent, tailscode.guard.device, tailscode.guard.welcome), (1, true, Welcome { pictures: 5, max: 5, keys: 3 }));
+        assert_eq!((tailscode.guard.consent, tailscode.guard.device, tailscode.guard.welcome), (1, true, Welcome { pictures: 0, max: 5, keys: 3 }));
         assert!(!tailscode.guard.public);
         assert_eq!((tailscode.plans.monthly.pictures, tailscode.plans.monthly.keep, tailscode.plans.once.pictures), (20, 60, 50));
         assert_eq!(tailscode.plans.monthly.products.len(), 2);

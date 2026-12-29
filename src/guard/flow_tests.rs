@@ -737,6 +737,16 @@ fn a_payment_is_planned_from_one_helping_and_the_wallet() {
 }
 
 #[test]
+fn the_next_picture_of_somebody_new_is_the_free_max_one() {
+    let person = Person::default();
+    let empty = Totals { balance: 0, purchased: 0 };
+    let bought = Totals { balance: 210, purchased: 210 };
+    assert_eq!(next_class(21, &[], empty, &person, true), Some((Class::Free, true)));
+    assert_eq!(next_class(21, &[], empty, &person, false), None);
+    assert_eq!(next_class(21, &[], bought, &person, true), Some((Class::Bought, false)));
+}
+
+#[test]
 fn a_stop_is_told_with_where_it_happened() {
     assert_eq!(Stop::by_provider(Reason::Copy).stage, Stage::While);
 }

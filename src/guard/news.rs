@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use super::ceilings::Level;
+use super::ceilings::{Level, MAX_PICTURE};
 use super::policy::Tenant;
 use super::strikes::{BY_GUARD, DAY};
 use crate::error::AppError;
@@ -65,7 +65,7 @@ async fn money(db: &impl D1Exec, tenant: &Tenant, slug: &str, now: i64) -> Resul
         if ceiling == 0 || spent * 2 < ceiling {
             continue;
         }
-        let is_full = spent + LEAST_PICTURE > ceiling;
+        let is_full = spent + next_picture(level, tenant) > ceiling;
         let (mark, title, rest) = if is_full {
             ("full", "Cloud pictures are full for today", " No more of them are made until midnight UTC.")
         } else {
@@ -79,6 +79,12 @@ async fn money(db: &impl D1Exec, tenant: &Tenant, slug: &str, now: i64) -> Resul
         });
     }
     Ok(news)
+}
+
+/// What the next picture of a level may cost at least. A free one is a Max picture where that is all somebody new has.
+fn next_picture(level: Level, tenant: &Tenant) -> i64 {
+    let is_max = level == Level::Free && tenant.guard.welcome.pictures == 0;
+    if is_max { MAX_PICTURE } else { LEAST_PICTURE }
 }
 
 async fn unusual(db: &impl D1Exec, tenant: &Tenant, slug: &str, now: i64) -> Result<Option<News>, AppError> {
@@ -192,17 +198,26 @@ mod tests {
     }
 
     #[test]
+    fn a_free_day_is_full_once_it_has_no_room_for_a_max_picture() {
+        let db = LocalD1::migrated();
+        spend(&db, "free", 710_000);
+        let news = told(&db);
+        assert_eq!(news.len(), 1);
+        assert!(news[0].id.ends_with(":full") && news[0].body.starts_with("Free pictures cost $0.71 of today's $1.00."));
+    }
+
+    #[test]
     fn half_a_day_and_a_full_one_are_told_under_two_names() {
         let db = LocalD1::migrated();
-        spend(&db, "free", 1_500_000);
-        spend(&db, "given", 9_990_000);
-        spend(&db, "all", 49_950_000);
+        spend(&db, "free", 500_000);
+        spend(&db, "given", 990_000);
+        spend(&db, "all", 4_995_000);
         let news = told(&db);
         assert_eq!(news.len(), 2);
         assert_eq!(news[0].id, format!("cloud:tailscode:free:{}:half", crate::guard::flow::day(NOW)));
-        assert_eq!(news[0].body, "Free pictures cost $1.50 of today's $3.00.");
+        assert_eq!(news[0].body, "Free pictures cost $0.50 of today's $1.00.");
         assert!(news[1].id.ends_with(":full"));
-        assert_eq!(news[1].body, "All pictures cost $49.95 of today's $50.00. No more of them are made until midnight UTC.");
+        assert_eq!(news[1].body, "All pictures cost $4.99 of today's $5.00. No more of them are made until midnight UTC.");
     }
 
     #[test]

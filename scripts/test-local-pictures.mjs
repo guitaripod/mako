@@ -106,6 +106,15 @@ async function withGuard(changes, work) {
   }
 }
 
+/** What somebody new gets as the migrations leave it. The parts that count ordinary pictures start with five of those too. */
+let shippedWelcome;
+
+async function startWithFive() {
+  const guard = JSON.parse(await one("SELECT image_guard FROM apps WHERE app_id = 'tailscode'"));
+  shippedWelcome = guard.welcome;
+  await sql("UPDATE apps SET image_guard = ?1 WHERE app_id = 'tailscode'", JSON.stringify({ ...guard, welcome: { ...guard.welcome, pictures: 5 } }));
+}
+
 let people = 0;
 
 /** Somebody with the app on a phone. */
@@ -242,6 +251,33 @@ const parts = {
     await inside("/internal/wallet/grant", eve.bought());
     const second = await eve.paint("a", { model: "max" });
     check("and takes them once they are there", [second.status, second.json.picture?.counted, await has()], [200, 5, [9, false]]);
+  },
+
+  async "what somebody new gets: one Max picture and nothing else"() {
+    await withGuard({ welcome: shippedWelcome }, async () => {
+      const eve = await Somebody.new();
+      const has = async () => [await eve.left(), (await eve.standing()).max_free];
+      const { free, welcome } = await eve.standing();
+      check("their start is given and holds no ordinary picture", [free, welcome, await has()], [0, "given", [0, true]]);
+      check("an ordinary picture is not begun", [(await eve.paint()).code, await has()], ["insufficient_credits", [0, true]]);
+      check("nor are two in Max at once", [(await eve.paint("a", { model: "max", n: 2 })).code, await has()], ["insufficient_credits", [0, true]]);
+      const refused = await eve.paint("MOCK_DECLINED", { model: "max" });
+      check("one that was refused leaves it to be had", [refused.status === 200, await has()], [false, [0, true]]);
+      const made = await eve.paint("a", { model: "max", given: [PIXEL] });
+      check("a photo of theirs is changed in Max, for nothing", [made.status, made.json.picture?.resolution, made.json.picture?.counted, await has()], [200, "Max", 0, [0, false]]);
+      check("a second one needs a pack", (await eve.paint("b", { model: "max" })).code, "insufficient_credits");
+      await inside("/internal/wallet/grant", eve.bought());
+      check("a pack brings ten and nothing is given a second time", [await eve.standing().then(({ balance, bought }) => [balance, bought]), await has()], [[10, 10], [10, false]]);
+      const subscriber = await Somebody.new();
+      await subscriber.holds(PRO.monthly);
+      const { balance, plan, max_free } = await subscriber.standing();
+      check("Pro has its twenty and the free one beside them", [balance, plan.left, max_free], [0, 20, true]);
+      const full = await Somebody.new();
+      await withGuard({ ceilings: { free: 0.0001, given: 0.0001, all: 50, sandbox: 2 } }, async () => {
+        const late = await full.paint("a", { model: "max" });
+        check("on a day that is spent it waits for tomorrow, and the balance says until when", [late.code, (await full.standing()).full_until, (await full.standing()).max_free], ["cloud_full", late.json.error.until, true]);
+      });
+    });
   },
 
   async "sizes, several at once and changing a picture"() {
@@ -681,6 +717,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => stop().fina
 
 try {
   await start();
+  await startWithFive();
   for (const [name, part] of Object.entries(parts)) {
     if (ONLY && !name.includes(ONLY)) continue;
     console.log(`== ${name}`);

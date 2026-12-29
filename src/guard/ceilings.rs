@@ -10,6 +10,9 @@ use crate::error::AppError;
 use crate::wallet::d1::{int, D1Exec, Stmt};
 use crate::wallet::Val;
 
+/// What a Max picture is reserved at, which is the most it may cost. A free one needs as much room as a paid one.
+pub const MAX_PICTURE: i64 = 300_000;
+
 /// Who a picture is for, as far as the day's money goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {

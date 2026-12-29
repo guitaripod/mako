@@ -11,7 +11,7 @@ use uuid::Uuid;
 use worker::{D1Database, Env, Request, Response, Result, RouteContext};
 
 use super::bank::Source;
-use super::ceilings;
+use super::ceilings::{self, MAX_PICTURE};
 use super::flow::{self, Clock, Hands, Order, Shop};
 use super::jobs::{self, Ask, Job, Kind, State};
 use super::live::{self, AppleDesk, ChainPainter, LedgerHoldings, LiveChecker, R2Vault, TokenVouch, Wanted, WorkerClock};
@@ -45,7 +45,7 @@ const REST_OF_BODY: u64 = 200_000;
 /// Max picture of words alone cost 4.6 cents on 2026-12-29 and 13.4 from the model behind it; six attached ones come on top.
 fn most_micro_usd(is_max: bool, resolution: Resolution) -> i64 {
     match resolution {
-        _ if is_max => 300_000,
+        _ if is_max => MAX_PICTURE,
         Resolution::OneK | Resolution::TwoK => 60_000,
         Resolution::FourK => 123_000,
     }
@@ -549,8 +549,8 @@ async fn standing(env: &Env, db: &D1Database, auth: &AuthedUser, tenant: &Tenant
     let totals = purse.totals().await?;
     let closing = strikes::closing(db, &auth.app_id, person, now).await?;
     let spent = ceilings::spent(db, &auth.app_id, &flow::day(now)).await?;
-    let has_room = flow::plan_funding(1, credits_each, &helpings, totals, &known)
-        .is_none_or(|funding| ceilings::has_room(&spent, funding.class, most_micro_usd(false, Resolution::OneK), &tenant.guard.ceilings));
+    let has_room = flow::next_class(credits_each, &helpings, totals, &known, max_free)
+        .is_none_or(|(class, is_max)| ceilings::has_room(&spent, class, most_micro_usd(is_max, Resolution::OneK), &tenant.guard.ceilings));
     Ok(Standing {
         open: tenant.guard.is_open_to(person),
         balance: totals.balance.max(0) / credits_each.max(1),

@@ -136,6 +136,13 @@ pub fn plan_funding(units: i64, credits_each: i64, helpings: &[Helping], totals:
     Some(Funding { helping: helping.filter(|_| from_helping > 0).map(|helping| (helping.clone(), from_helping)), credits, class })
 }
 
+/// Whose money the next picture of somebody would be, and whether it is a Max one: an ordinary picture where they have one,
+/// and otherwise the free Max one, which is all that somebody new has.
+pub fn next_class(credits_each: i64, helpings: &[Helping], totals: Totals, person: &Person, has_free_max: bool) -> Option<(Class, bool)> {
+    let ordinary = plan_funding(1, credits_each, helpings, totals, person).map(|funding| (funding.class, false));
+    ordinary.or(has_free_max.then_some((Class::Free, true)))
+}
+
 fn class_of_helping(helping: &Helping) -> Class {
     match (helping.sandbox, helping.free) {
         (true, _) => Class::Sandbox,

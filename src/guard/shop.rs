@@ -70,13 +70,13 @@ impl<D: D1Exec, P: Purse, H: Holdings, V: Vouch> PlanShop<'_, D, P, H, V> {
     async fn welcome(&self, person: &Person) -> Result<i64, AppError> {
         let welcome = self.tenant.guard.welcome;
         let Some(midgar_id) = self.midgar_id else { return Ok(person.taste) };
-        if welcome.pictures == 0 || person.welcomed.is_some() || !self.vouch.is_attested() {
+        if welcome.is_nothing() || person.welcomed.is_some() || !self.vouch.is_attested() {
             return Ok(person.taste);
         }
         let app_id = self.tenant.app_id.as_str();
         let is_new = !crate::returning::is_returning(self.db, app_id, "midgar", midgar_id).await?;
         let is_given = is_new && self.vouch.keys_lately().await.map_or(true, |keys| keys <= welcome.keys);
-        if is_given {
+        if is_given && welcome.pictures > 0 {
             let credits = i64::from(welcome.pictures) * self.credits_each;
             self.purse.give(&welcome_key(app_id), credits, &format!("{} pictures to start with", welcome.pictures)).await?;
         }
@@ -157,7 +157,7 @@ impl<D: D1Exec, P: Purse, H: Holdings, V: Vouch> Shop for PlanShop<'_, D, P, H, 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::guard::policy;
+    use crate::guard::policy::{self, Welcome};
     use crate::guard::purse::{Totals, WalletPurse};
     use crate::wallet::testing::{FakeWallets, LocalD1};
     use futures::executor::block_on;
@@ -228,6 +228,13 @@ mod tests {
             Self { db, wallets: FakeWallets::new(), tenant }
         }
 
+        /// The same world where the free start is this many ordinary pictures and this much for a Max one.
+        fn starting_with(pictures: u32, max: u32) -> Self {
+            let mut world = Self::new();
+            world.tenant.guard.welcome = Welcome { pictures, max, ..world.tenant.guard.welcome };
+            world
+        }
+
         fn purse(&self) -> WalletPurse<'_, LocalD1, FakeWallets> {
             WalletPurse { db: &self.db, wallets: &self.wallets, midgar_id: EVE, app_id: "tailscode" }
         }
@@ -263,8 +270,28 @@ mod tests {
     }
 
     #[test]
-    fn a_new_device_gets_five_once() {
+    fn a_new_device_gets_one_max_picture_and_no_ordinary_one() {
         let world = World::new();
+        for _ in 0..2 {
+            let helpings = world.visit(&production(vec![]), &phone(true, Some(1)), NOW).unwrap();
+            let seen: Vec<(i64, bool, bool)> = helpings.iter().map(|helping| (helping.left, helping.for_max, helping.free)).collect();
+            assert_eq!(seen, [(5, true, true)]);
+        }
+        assert_eq!((world.totals().balance, world.person().welcomed, world.person().taste), (0, Some(true), 5));
+        assert_eq!(world.db.int("SELECT COUNT(*) FROM credit_transactions", &[]), 0);
+    }
+
+    #[test]
+    fn nothing_to_start_with_decides_nothing() {
+        let world = World::starting_with(0, 0);
+        let phone = phone(true, Some(1));
+        assert!(world.visit(&production(vec![]), &phone, NOW).unwrap().is_empty());
+        assert_eq!((world.person().welcomed, phone.asked.get()), (None, 0));
+    }
+
+    #[test]
+    fn a_new_device_gets_five_once() {
+        let world = World::starting_with(5, 5);
         let phone = phone(true, Some(1));
         for _ in 0..3 {
             world.visit(&production(vec![]), &phone, NOW).unwrap();
@@ -274,31 +301,31 @@ mod tests {
 
     #[test]
     fn a_new_device_gets_one_max_picture_beside_the_five_and_sees_it_at_once() {
-        let world = World::new();
+        let world = World::starting_with(5, 5);
         let held = production(vec![item(MONTHLY, "t1")]);
         for _ in 0..2 {
             let helpings = world.visit(&held, &phone(true, Some(1)), NOW).unwrap();
             let seen: Vec<(i64, bool, bool)> = helpings.iter().map(|helping| (helping.left, helping.for_max, helping.free)).collect();
             assert_eq!(seen, [(5, true, true), (20, false, false)]);
         }
-        let world = World::new();
+        let world = World::starting_with(5, 5);
         assert!(world.visit(&production(vec![]), &phone(true, Some(4)), NOW).unwrap().is_empty());
         assert_eq!(world.person().taste, 0);
     }
 
     #[test]
     fn a_device_that_keeps_starting_over_gets_none_and_apples_silence_gives_them() {
-        let world = World::new();
+        let world = World::starting_with(5, 5);
         world.visit(&production(vec![]), &phone(true, Some(4)), NOW).unwrap();
         assert_eq!((world.totals().balance, world.person().welcomed), (0, Some(false)));
-        let world = World::new();
+        let world = World::starting_with(5, 5);
         world.visit(&production(vec![]), &phone(true, None), NOW).unwrap();
         assert_eq!(world.totals().balance, 105);
     }
 
     #[test]
     fn a_device_nobody_vouches_for_is_left_undecided_until_one_is() {
-        let world = World::new();
+        let world = World::starting_with(5, 5);
         world.visit(&production(vec![]), &phone(false, None), NOW).unwrap();
         assert_eq!((world.totals().balance, world.person().welcomed), (0, None));
         world.visit(&production(vec![]), &phone(true, Some(1)), NOW).unwrap();
