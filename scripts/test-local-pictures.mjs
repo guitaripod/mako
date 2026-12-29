@@ -523,7 +523,8 @@ const parts = {
           headers: { Authorization: `Bearer ${key}`, "X-App-ID": "pixie", ...(device ? { "X-Midgar-Device-Token": device } : {}) },
           body: { model: "standard", prompt, n: 1, ...(given.length ? { image: given } : {}) },
         });
-      return { id, paint, left: () => one("SELECT balance FROM user_credits WHERE app_id = 'pixie' AND user_id = ?1", id) };
+      const leave = async () => (await ask("DELETE", "/v1/identity", { headers: { Authorization: `Bearer ${key}`, "X-App-ID": "pixie" } })).status;
+      return { id, paint, leave, left: () => one("SELECT balance FROM user_credits WHERE app_id = 'pixie' AND user_id = ?1", id) };
     };
     await sql("UPDATE apps SET runway_days = 0 WHERE app_id = 'pixie'");
     const refusals = (id) => sql("SELECT stage, reason FROM picture_refusals WHERE app_id = 'pixie' AND person = ?1 ORDER BY at, stage", `user:${id}`);
@@ -555,6 +556,11 @@ const parts = {
     check("and on the device", await one("SELECT device FROM picture_people WHERE app_id = 'pixie' AND person = ?1", `user:${adam.id}`), "shut");
     check("a device that was shut out elsewhere is shut out here", (await (await buyer(105)).paint("a hat", { device: "mock-shut" })).code, "cloud_closed");
     check("one Apple says nothing about is let in", (await (await buyer(105)).paint("a hat", { device: "mock-away" })).status, 200);
+
+    const noa = await buyer(105);
+    await noa.paint("MOCK_BAD_WORDS");
+    check("a refusal is noted", (await refusals(noa.id)).length, 1);
+    check("and goes with the account", [await noa.leave(), (await refusals(noa.id)).length], [200, 0]);
   },
 
   async "the words"() {

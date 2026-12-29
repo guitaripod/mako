@@ -6,6 +6,7 @@ use crate::credits::get_user_balance;
 use crate::ledgers::{Account, Ledgers};
 use crate::wallet::ops::Grant;
 use crate::wallet::Kind;
+use crate::guard::people;
 use crate::handlers::oauth_native::validate_apple_identity_token;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -503,6 +504,9 @@ pub async fn delete_identity(req: Request, ctx: RouteContext<()>) -> Result<Resp
     remember_device(&db, &auth).await;
     if let Err(e) = Ledgers::new(&ctx.env, &db).erase_partition(&auth.account).await {
         return AppError::from(e).to_response();
+    }
+    if let Err(e) = people::leave(&db, &auth.app_id, &people::person_of(&auth.account)).await {
+        return e.to_response();
     }
     let uid = auth.user_id;
 

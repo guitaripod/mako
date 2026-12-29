@@ -13,11 +13,14 @@ pub const DEVICE_GOOD_FOR: i64 = 30 * DAY;
 /// After how many used and refunded packs no more are sold.
 const MOST_USED_REFUNDS: i64 = 2;
 
+/// What the name of a person begins with who has an account in one app and no Midgar ID.
+const ACCOUNT_ALONE: &str = "user:";
+
 /// Who a person is to the guard: their Midgar ID, or the account of a copy from before there was one.
 pub fn person_of(account: &Account) -> String {
     match account.midgar_id() {
         Some(midgar_id) => midgar_id.to_lowercase(),
-        None => format!("user:{}", account.user_id()),
+        None => format!("{ACCOUNT_ALONE}{}", account.user_id()),
     }
 }
 
@@ -222,6 +225,17 @@ pub async fn erase(db: &impl D1Exec, person: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Somebody deleted their account in one app. What was refused them there goes with it, and so does everything else where
+/// the account was all they had. A Midgar ID lives on in my other apps, with its agreement, its free start and whatever
+/// closed it.
+pub async fn leave(db: &impl D1Exec, app_id: &str, person: &str) -> Result<(), AppError> {
+    if person.starts_with(ACCOUNT_ALONE) {
+        return erase(db, person).await;
+    }
+    db.exec("DELETE FROM picture_refusals WHERE person = ?1 AND app_id = ?2", &[person.into(), app_id.into()]).await?;
+    Ok(())
+}
+
 /// Two Midgar IDs became one: whatever stood against or for the first stands for the one that is left, the harder
 /// closing of the two among it.
 pub async fn merge(db: &impl D1Exec, from: &str, to: &str) -> Result<(), AppError> {
@@ -256,6 +270,7 @@ pub async fn merge(db: &impl D1Exec, from: &str, to: &str) -> Result<(), AppErro
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::guard::check::{Reason, Stage, Stop};
     use crate::guard::strikes::{self, Closing};
     use crate::wallet::testing::LocalD1;
     use futures::executor::block_on;
@@ -326,6 +341,24 @@ mod tests {
         assert_eq!(block_on(read(&db, "tailscode", ANN)).unwrap(), Person::default());
         assert!(block_on(strikes::closing(&db, "pixie", ANN, NOW)).unwrap().unwrap().for_good);
         assert_eq!(block_on(strikes::closing(&db, "tailscode", BEN, NOW)).unwrap(), None);
+    }
+
+    #[test]
+    fn leaving_one_app_takes_its_refusals_and_leaves_what_a_midgar_id_has_elsewhere() {
+        let db = LocalD1::migrated();
+        let stop = Stop { stage: Stage::Before, reason: Reason::Sexual, clear: true, for_good: false };
+        let alone = "user:carl";
+        for (id, app_id, person) in [("a", "pixie", ANN), ("b", "tailscode", ANN), ("c", "pixie", alone)] {
+            let note = strikes::note(id, app_id, person, &stop, NOW);
+            db.run(&note.sql, &note.params);
+            block_on(consent(&db, app_id, person, 1, NOW)).unwrap();
+        }
+        block_on(leave(&db, "pixie", ANN)).unwrap();
+        block_on(leave(&db, "pixie", alone)).unwrap();
+        let left = block_on(db.rows("SELECT id FROM picture_refusals", &[])).unwrap();
+        assert_eq!(left.iter().filter_map(|row| text(row, "id")).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(block_on(read(&db, "tailscode", ANN)).unwrap().consent, 1);
+        assert_eq!(block_on(read(&db, "pixie", alone)).unwrap(), Person::default());
     }
 
     #[test]
