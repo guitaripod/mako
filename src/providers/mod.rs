@@ -21,6 +21,8 @@ pub(crate) use gemini::split_image_input;
 pub struct Strict {
     /// Who is asking, as a hash that says nothing else, so a provider can name one person instead of everybody.
     pub safety_identifier: String,
+    /// Whether a model that makes nothing and names no rule hands the request to the next one. A named rule never does.
+    pub passes_on_unclear: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

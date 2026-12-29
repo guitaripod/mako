@@ -227,6 +227,13 @@ pub async fn load(db: &impl D1Exec, app_id: &str) -> Result<Option<Tenant>, AppE
     Ok(Some(Tenant { app_id: app_id.to_string(), guard, plans: PicturePlans::read(text(row, "picture_plans"))? }))
 }
 
+/// The checks around a tenant that keeps its own way of painting and being paid (`lookout`), or none when its row has
+/// none. A tenant behind the guard itself needs none.
+pub async fn checks(db: &impl D1Exec, app_id: &str) -> Result<Option<GuardPolicy>, AppError> {
+    let rows = db.rows("SELECT image_checks FROM apps WHERE app_id = ?1", &[app_id.into()]).await?;
+    GuardPolicy::read(rows.first().and_then(|row| text(row, "image_checks")))
+}
+
 /// A tenant behind the guard and the name my other services know its app by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Guarded {
@@ -236,9 +243,19 @@ pub struct Guarded {
 
 /// Every tenant behind the guard.
 pub async fn guarded(db: &impl D1Exec) -> Result<Vec<Guarded>, AppError> {
-    let rows = db
-        .rows("SELECT app_id, COALESCE(NULLIF(registry_slug, ''), app_id) AS slug FROM apps WHERE TRIM(COALESCE(image_guard, '')) <> '' ORDER BY app_id", &[])
-        .await?;
+    tenants_with(db, "image_guard").await
+}
+
+/// Every tenant with the checks alone.
+pub async fn checked(db: &impl D1Exec) -> Result<Vec<Guarded>, AppError> {
+    tenants_with(db, "image_checks").await
+}
+
+async fn tenants_with(db: &impl D1Exec, column: &'static str) -> Result<Vec<Guarded>, AppError> {
+    let sql = format!(
+        "SELECT app_id, COALESCE(NULLIF(registry_slug, ''), app_id) AS slug FROM apps WHERE TRIM(COALESCE({column}, '')) <> '' ORDER BY app_id"
+    );
+    let rows = db.rows(&sql, &[]).await?;
     let of = |row: &Value, name: &str| text(row, name).unwrap_or_default().to_string();
     Ok(rows.iter().map(|row| Guarded { app_id: of(row, "app_id"), slug: of(row, "slug") }).collect())
 }
@@ -280,6 +297,18 @@ mod tests {
         assert_eq!((guard.hourly, guard.daily, guard.pictures), (5, 120, 4));
         assert_eq!((guard.ceilings.free, guard.ceilings.all), (1.5, 50.0));
         assert_eq!([micro(3.0), micro(0.0), micro(-1.0), micro(f64::NAN)], [3_000_000, 0, 0, 0]);
+    }
+
+    #[test]
+    fn pixiepocket_has_the_checks_and_not_the_guard_and_nobody_else_has_them() {
+        let db = LocalD1::migrated();
+        let policy = block_on(checks(&db, "pixie")).unwrap().unwrap();
+        assert_eq!(policy, GuardPolicy { device: true, ..GuardPolicy::default() });
+        assert_eq!(block_on(checked(&db)).unwrap(), [Guarded { app_id: "pixie".into(), slug: "pixiepocket".into() }]);
+        assert_eq!(block_on(checks(&db, "tailscode")).unwrap(), None);
+        assert_eq!(block_on(checks(&db, "nobody")).unwrap(), None);
+        db.run("UPDATE apps SET image_checks = '{\"device\":1}' WHERE app_id = 'pixie'", &[]);
+        assert!(block_on(checks(&db, "pixie")).is_err());
     }
 
     #[test]

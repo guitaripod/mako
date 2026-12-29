@@ -52,7 +52,7 @@ fn whose(level: Level) -> &'static str {
 pub async fn gather(db: &impl D1Exec, tenant: &Tenant, slug: &str, now: i64) -> Result<Vec<News>, AppError> {
     let mut news = money(db, tenant, slug, now).await?;
     news.extend(unusual(db, tenant, slug, now).await?);
-    news.extend(shut_out(db, tenant, slug, now).await?);
+    news.extend(shut_out(db, &tenant.app_id, slug, now).await?);
     news.extend(failing(db, tenant, slug, now).await?);
     Ok(news)
 }
@@ -106,14 +106,16 @@ async fn unusual(db: &impl D1Exec, tenant: &Tenant, slug: &str, now: i64) -> Res
     }))
 }
 
-async fn shut_out(db: &impl D1Exec, tenant: &Tenant, slug: &str, now: i64) -> Result<Vec<News>, AppError> {
+/// Who the guard shut out for good or until it is looked at, which is news of a tenant with the checks alone too.
+pub async fn shut_out(db: &impl D1Exec, app_id: &str, slug: &str, now: i64) -> Result<Vec<News>, AppError> {
     let rows = db
         .rows(
             "SELECT c.person, c.for_good, c.reason, c.at FROM picture_closings c
              WHERE c.until IS NULL AND c.by_whom = ?1 AND c.at > ?2
-               AND (c.app_id = ?3 OR (c.app_id = '*' AND EXISTS (SELECT 1 FROM picture_jobs j WHERE j.person = c.person AND j.app_id = ?3)))
+               AND (c.app_id = ?3 OR (c.app_id = '*' AND (EXISTS (SELECT 1 FROM picture_jobs j WHERE j.person = c.person AND j.app_id = ?3)
+                                                       OR EXISTS (SELECT 1 FROM picture_refusals r WHERE r.person = c.person AND r.app_id = ?3))))
              ORDER BY c.at DESC LIMIT 20",
-            &[BY_GUARD.into(), (now - DAY).into(), tenant.app_id.as_str().into()],
+            &[BY_GUARD.into(), (now - DAY).into(), app_id.into()],
         )
         .await?;
     Ok(rows

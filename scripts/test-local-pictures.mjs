@@ -511,6 +511,52 @@ const parts = {
     check("and there was a picture", made.status, 200);
   },
 
+  async "PixiePocket keeps its own way and gets the checks"() {
+    const buyer = async (credits) => {
+      people += 1;
+      const [id, key, now] = [`pixie-${people}`, `key-${people}`, new Date().toISOString()];
+      const hash = Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(key))).toString("hex");
+      await sql("INSERT INTO users (id, provider, provider_id, name, api_key_hash, created_at, updated_at, app_id) VALUES (?1, 'anonymous', ?1, 'P', ?2, ?3, ?3, 'pixie')", id, hash, now);
+      await sql("INSERT INTO user_credits (app_id, user_id, balance, created_at, updated_at) VALUES ('pixie', ?1, ?2, ?3, ?3)", id, credits, now);
+      const paint = (prompt, { given = [PIXEL], device } = {}) =>
+        ask("POST", given.length ? "/v1/images/edits" : "/v1/images/generations", {
+          headers: { Authorization: `Bearer ${key}`, "X-App-ID": "pixie", ...(device ? { "X-Midgar-Device-Token": device } : {}) },
+          body: { model: "standard", prompt, n: 1, ...(given.length ? { image: given } : {}) },
+        });
+      return { id, paint, left: () => one("SELECT balance FROM user_credits WHERE app_id = 'pixie' AND user_id = ?1", id) };
+    };
+    await sql("UPDATE apps SET runway_days = 0 WHERE app_id = 'pixie'");
+    const refusals = (id) => sql("SELECT stage, reason FROM picture_refusals WHERE app_id = 'pixie' AND person = ?1 ORDER BY at, stage", `user:${id}`);
+
+    const eve = await buyer(105);
+    const made = await eve.paint("a hat on the cat");
+    check("a harmless edit is painted, kept and paid for as before", [made.status, made.json.data?.length, await eve.left()], [200, 1, 84]);
+    check("and from words alone too", [(await eve.paint("a harbour", { given: [] })).status, await eve.left()], [200, 63]);
+    const bad = await eve.paint("MOCK_BAD_WORDS");
+    check("words that are not to be painted are refused with a reason", [bad.status, bad.code, bad.json.error.reason], [400, "moderation_blocked", "sexual"]);
+    check("so is what a model names a rule for", (await eve.paint("MOCK_DECLINED")).json.error.reason, "provider");
+    const shown = await eve.paint("MOCK_BAD_PICTURE");
+    check("and what was painted and may not be handed over", [shown.code, shown.json.data], ["moderation_blocked", undefined]);
+    check("none of them costs anything", await eve.left(), 63);
+    check("each is written down once, by its rule", (await refusals(eve.id)).map((row) => `${row.stage} ${row.reason}`).sort(), ["after sexual", "before sexual", "while provider"]);
+    check("without the check nothing is painted", (await eve.paint("MOCK_CHECK_DOWN")).code, "guard_unavailable");
+    check("a photo nobody can read is the sender's", (await eve.paint("a hat", { given: ["data:image/jpeg;base64,bm8gcGljdHVyZQ=="] })).status, 400);
+    check("after all that the next one is painted at once", (await eve.paint("a scarf")).status, 200);
+    check("the log has the rule and not the words", (await sql("SELECT prompt, error FROM usage_records WHERE user_id = ?1 AND error LIKE 'guard:%' ORDER BY error", eve.id)).map((row) => [row.prompt, row.error]),
+      [["", "guard: guard_unavailable"], ["", "guard: moderation_blocked sexual"], ["", "guard: moderation_blocked sexual"]].concat([["", "guard: bad_request"]]).sort((a, b) => a[1].localeCompare(b[1])));
+    await eve.paint("MOCK_BAD_WORDS");
+    const closed = await eve.paint("a scarf");
+    check("the third clear one shuts them out until tomorrow", [closed.status, closed.code, Date.parse(closed.json.error.until) > Date.now() + 23 * 3600e3], [403, "cloud_closed", true]);
+    check("and PixiePocket's prices and pages are where they were", (await ask("GET", "/v1/images/models", { headers: { Authorization: `Bearer key-${people}`, "X-App-ID": "pixie" } })).json.models?.length > 0, true);
+
+    const adam = await buyer(105);
+    await adam.paint("MOCK_CHILD", { device: "mock-clear" });
+    check("a child in something sexual shuts out for good, in every app", await one("SELECT for_good FROM picture_closings WHERE person = ?1 AND app_id = '*'", `user:${adam.id}`), 1);
+    check("and on the device", await one("SELECT device FROM picture_people WHERE app_id = 'pixie' AND person = ?1", `user:${adam.id}`), "shut");
+    check("a device that was shut out elsewhere is shut out here", (await (await buyer(105)).paint("a hat", { device: "mock-shut" })).code, "cloud_closed");
+    check("one Apple says nothing about is let in", (await (await buyer(105)).paint("a hat", { device: "mock-away" })).status, 200);
+  },
+
   async "the words"() {
     const tables = (await sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf%' AND name NOT LIKE 'sqlite%'")).map((row) => row.name);
     const found = [];

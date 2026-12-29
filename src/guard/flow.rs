@@ -11,7 +11,7 @@ use super::ceilings::{self, Class};
 use super::check::{Checker, Picture, Stop};
 use super::jobs::{self, Ask, Begun, End, Finish, Job, JobRef, Made};
 use super::people::{self, Device, Person};
-use super::policy::Tenant;
+use super::policy::{GuardPolicy, Tenant};
 use super::purse::{Purse, Totals};
 use super::refusal::Refusal;
 use super::strikes::{self, Closing, DAY, EVERYWHERE};
@@ -196,7 +196,7 @@ fn answer(begun: Begun) -> Result<Job, Refusal> {
 }
 
 /// Tells the log of something the sweep has to finish. The tests run where there is no log.
-fn note_fault(what: &str, error: &AppError) {
+pub(super) fn note_fault(what: &str, error: &AppError) {
     #[cfg(target_arch = "wasm32")]
     worker::console_error!("{}: {:?}", what, error);
     #[cfg(not(target_arch = "wasm32"))]
@@ -205,6 +205,51 @@ fn note_fault(what: &str, error: &AppError) {
 
 fn wrong(message: String) -> Refusal {
     Refusal::Other(AppError::BadRequest(message))
+}
+
+/// Asks Apple about the device when nobody has or it was long ago, and writes on it what was still to be written. A
+/// device that was shut out shuts out whoever holds it now. A device known lately is not asked about again.
+pub(super) async fn look_at_device(db: &impl D1Exec, desk: &impl Desk, app_id: &str, name: &str, person: &Person, now: i64) -> Result<Seen, AppError> {
+    if let Some(known) = person.device.filter(|_| person.device_is_known(now)) {
+        return Ok(Seen::Device(known));
+    }
+    if let Some(wanted) = person.device_wanted {
+        if desk.mark(wanted).await {
+            people::saw_device(db, app_id, name, wanted, now).await?;
+        }
+        return Ok(Seen::Device(wanted));
+    }
+    let seen = desk.look().await;
+    if let Seen::Device(device) = seen {
+        if device == Device::Shut {
+            let closing = Closing { app_id: EVERYWHERE.to_string(), until: None, for_good: true, reason: strikes::BY_DEVICE.to_string() };
+            strikes::shut(db, name, &closing, strikes::BY_DEVICE, now).await?;
+        }
+        people::saw_device(db, app_id, name, device, now).await?;
+    }
+    Ok(seen)
+}
+
+/// Shuts somebody out when a refusal that was written down is one too many, on the device too when it is for good.
+pub(super) async fn count_against(
+    db: &impl D1Exec,
+    desk: &impl Desk,
+    guard: &GuardPolicy,
+    app_id: &str,
+    person: &str,
+    stop: &Stop,
+    now: i64,
+) -> Result<(), AppError> {
+    let count = strikes::count(db, app_id, person, now).await?;
+    let Some(closing) = strikes::verdict(app_id, stop, count, guard.strikes, now) else { return Ok(()) };
+    strikes::shut(db, person, &closing, strikes::BY_GUARD, now).await?;
+    if closing.for_good && guard.device {
+        people::want_device(db, app_id, person, Device::Shut).await?;
+        if desk.mark(Device::Shut).await {
+            people::saw_device(db, app_id, person, Device::Shut, now).await?;
+        }
+    }
+    Ok(())
 }
 
 impl<D: D1Exec, P: Purse, C: Checker, S: Shop, V: Vault, A: Painter, K: Desk, T: Clock> Hands<'_, D, P, C, S, V, A, K, T> {
@@ -265,31 +310,16 @@ impl<D: D1Exec, P: Purse, C: Checker, S: Shop, V: Vault, A: Painter, K: Desk, T:
         Ok(person)
     }
 
-    /// Asks Apple about the device when nobody has or it was long ago, and writes on it what was still to be written. A
-    /// device that was shut out shuts out whoever holds it now.
+    /// A device that Apple cannot be asked about is let in only when it was seen before.
     async fn know_device(&self, order: &Order<'_>, person: &Person) -> Result<(), Refusal> {
-        let (app_id, name, now) = (order.ask.app_id, order.ask.person, self.clock.now());
-        if !order.tenant.guard.device || person.device_is_known(now) {
+        if !order.tenant.guard.device {
             return Ok(());
         }
-        if let Some(wanted) = person.device_wanted {
-            if self.desk.mark(wanted).await {
-                people::saw_device(self.db, app_id, name, wanted, now).await?;
-            }
-            return Ok(());
-        }
-        match self.desk.look().await {
-            Seen::Device(device) => {
-                if device == Device::Shut {
-                    let closing = Closing { app_id: EVERYWHERE.to_string(), until: None, for_good: true, reason: strikes::BY_DEVICE.to_string() };
-                    strikes::shut(self.db, name, &closing, strikes::BY_DEVICE, now).await?;
-                }
-                people::saw_device(self.db, app_id, name, device, now).await?;
-                Ok(())
-            }
-            _ if person.device.is_some() => Ok(()),
-            Seen::Unnamed => Err(Refusal::DeviceUnknown),
-            Seen::Unanswered => Err(Refusal::Unavailable),
+        let seen = look_at_device(self.db, self.desk, order.ask.app_id, order.ask.person, person, self.clock.now()).await?;
+        match seen {
+            Seen::Unnamed if person.device.is_none() => Err(Refusal::DeviceUnknown),
+            Seen::Unanswered if person.device.is_none() => Err(Refusal::Unavailable),
+            _ => Ok(()),
         }
     }
 
@@ -414,25 +444,11 @@ impl<D: D1Exec, P: Purse, C: Checker, S: Shop, V: Vault, A: Painter, K: Desk, T:
             note_fault("a picture that came to nothing is still to be settled", &e);
         }
         if let Refusal::Stopped(stop) = &trouble.refusal {
-            if let Err(e) = self.count(order, stop, now).await {
+            let (app_id, person) = (order.ask.app_id, order.ask.person);
+            if let Err(e) = count_against(self.db, self.desk, &order.tenant.guard, app_id, person, stop, now).await {
                 note_fault("a refusal was not counted", &e);
             }
         }
         trouble.refusal
-    }
-
-    /// Shuts somebody out when a refusal was one too many, on the device too when it is for good.
-    async fn count(&self, order: &Order<'_>, stop: &Stop, now: i64) -> Result<(), AppError> {
-        let (app_id, person) = (order.ask.app_id, order.ask.person);
-        let count = strikes::count(self.db, app_id, person, now).await?;
-        let Some(closing) = strikes::verdict(app_id, stop, count, order.tenant.guard.strikes, now) else { return Ok(()) };
-        strikes::shut(self.db, person, &closing, strikes::BY_GUARD, now).await?;
-        if closing.for_good && order.tenant.guard.device {
-            people::want_device(self.db, app_id, person, Device::Shut).await?;
-            if self.desk.mark(Device::Shut).await {
-                people::saw_device(self.db, app_id, person, Device::Shut, now).await?;
-            }
-        }
-        Ok(())
     }
 }

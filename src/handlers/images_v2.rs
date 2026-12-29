@@ -13,6 +13,8 @@ use crate::providers::needs::{self, Needs, Resolution};
 use crate::watch::Watcher;
 use crate::providers::gemini::GEMINI_UNAVAILABLE;
 use crate::edits::{self, ChainLink, EditPricing, Funding, Tier};
+use crate::guard::live::Watch;
+use crate::guard::refusal::Refusal;
 use crate::{log_debug, log_error};
 use serde_json::json;
 use uuid::Uuid;
@@ -83,6 +85,11 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
         Err(e) => return e.to_response(),
     };
 
+    let watch = match Watch::open(&req, &env, &db, &auth).await {
+        Ok(watch) => watch,
+        Err(refusal) => return refusal.to_response(Utc::now().timestamp()),
+    };
+
     if let Err(_) = check_and_acquire_lock(&app_id, &user_id, &db).await {
         return Ok(Response::error("Another request is already in progress", 429)?);
     }
@@ -96,7 +103,7 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
     };
 
     let unified_request = UnifiedImageRequest {
-        strict: None,
+        strict: watch.as_ref().map(Watch::strict),
         prompt: generation_req.prompt.clone(),
         model: generation_req.model.clone(),
         n: Some(generation_req.n),
@@ -115,6 +122,24 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
     if let Err(e) = check_size_is_sold(priced.as_ref(), needs, generation_req.n) {
         let _ = release_lock(&app_id, &user_id, &db).await;
         return e.to_response();
+    }
+    if let Some(watch) = &watch {
+        if let Err(refusal) = watch.lookout().before(&generation_req.prompt, &[]).await {
+            return refused(&db, refusal, FailedRequest {
+                app_id: &app_id,
+                user_id: &user_id,
+                request_type: "generation",
+                provider: "guard",
+                model: &generation_req.model,
+                prompt: "",
+                size: recorded_size(&generation_req.size, resolution),
+                quality: &generation_req.quality,
+                image_count: generation_req.n,
+                input_images_count: None,
+                response_time_ms: (worker::Date::now().as_millis() - start_time) as u32,
+                error: "",
+            }).await;
+        }
     }
 
     let mut cost_estimate = provider.estimate_cost(&unified_request);
@@ -176,6 +201,9 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
                 response_time_ms: (worker::Date::now().as_millis() - start_time) as u32,
                 error: &error_msg,
             }).await;
+            if let (Some(watch), AppError::Declined(reason)) = (&watch, AppError::from(e)) {
+                return watch.lookout().declined(&reason).await.to_response(Utc::now().timestamp());
+            }
             return provider_failure_response(&error_msg, "prompt");
         }
     };
@@ -185,6 +213,27 @@ pub async fn generate(mut req: Request, env: Env, watcher: Option<&Watcher>) -> 
     let mut images_stored = 0;
     let served_model = served_model(&provider_response, &generation_req.model);
     let served_provider = providers::provider_name(&served_model);
+    if let Some(watch) = &watch {
+        let painted: Vec<&[u8]> = provider_response.images.iter().map(|image| image.data.as_slice()).collect();
+        if let Err(refusal) = watch.lookout().after(&painted).await {
+            crate::spend::count_images(&db, &app_id, served_provider, &served_model, painted.len() as u32, resolution, provider_response.usage.as_ref()).await;
+            release_claim(&db, &auth, funding.as_ref()).await;
+            return refused(&db, refusal, FailedRequest {
+                app_id: &app_id,
+                user_id: &user_id,
+                request_type: "generation",
+                provider: served_provider,
+                model: &served_model,
+                prompt: "",
+                size: recorded_size(&generation_req.size, resolution),
+                quality: &generation_req.quality,
+                image_count: generation_req.n,
+                input_images_count: None,
+                response_time_ms: (worker::Date::now().as_millis() - start_time) as u32,
+                error: "",
+            }).await;
+        }
+    }
     
     for (i, image_bytes) in provider_response.images.iter().enumerate() {
         if !policy.store_images {
@@ -427,6 +476,11 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
         Err(e) => return e.to_response(),
     };
 
+    let watch = match Watch::open(&req, &env, &db, &auth).await {
+        Ok(watch) => watch,
+        Err(refusal) => return refusal.to_response(Utc::now().timestamp()),
+    };
+
     if let Err(_) = check_and_acquire_lock(&app_id, &user_id, &db).await {
         return Ok(Response::error("Another request is already in progress", 429)?);
     }
@@ -445,7 +499,7 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
     }
 
     let unified_request = UnifiedEditRequest {
-        strict: None,
+        strict: watch.as_ref().map(Watch::strict),
         image: edit_req.image.clone(),
         prompt: edit_req.prompt.clone(),
         mask: edit_req.mask.clone(),
@@ -467,6 +521,25 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
     if let Err(e) = check_size_is_sold(priced.as_ref(), needs, edit_req.n) {
         let _ = release_lock(&app_id, &user_id, &db).await;
         return e.to_response();
+    }
+    if let Some(watch) = &watch {
+        let attached: Vec<&str> = edit_req.image.iter().chain(&edit_req.mask).chain(&edit_req.mask_region).map(String::as_str).collect();
+        if let Err(refusal) = watch.lookout().before(&edit_req.prompt, &attached).await {
+            return refused(&db, refusal, FailedRequest {
+                app_id: &app_id,
+                user_id: &user_id,
+                request_type: "edit",
+                provider: "guard",
+                model: &edit_req.model,
+                prompt: "",
+                size: recorded_size(&edit_req.size, resolution),
+                quality: &edit_req.quality,
+                image_count: edit_req.n,
+                input_images_count: Some(edit_req.image.len() as u8),
+                response_time_ms: (worker::Date::now().as_millis() - start_time) as u32,
+                error: "",
+            }).await;
+        }
     }
 
     let mut cost_estimate = provider.estimate_edit_cost(&unified_request);
@@ -525,6 +598,9 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
                 response_time_ms: (worker::Date::now().as_millis() - start_time) as u32,
                 error: &error_msg,
             }).await;
+            if let (Some(watch), AppError::Declined(reason)) = (&watch, AppError::from(e)) {
+                return watch.lookout().declined(&reason).await.to_response(Utc::now().timestamp());
+            }
             return provider_failure_response(&error_msg, "image");
         }
     };
@@ -534,6 +610,27 @@ pub async fn edit(mut req: Request, env: Env, watcher: Option<&Watcher>) -> Resu
     let mut images_stored = 0;
     let served_model = served_model(&provider_response, &edit_req.model);
     let served_provider = providers::provider_name(&served_model);
+    if let Some(watch) = &watch {
+        let painted: Vec<&[u8]> = provider_response.images.iter().map(|image| image.data.as_slice()).collect();
+        if let Err(refusal) = watch.lookout().after(&painted).await {
+            crate::spend::count_images(&db, &app_id, served_provider, &served_model, painted.len() as u32, resolution, provider_response.usage.as_ref()).await;
+            release_claim(&db, &auth, funding.as_ref()).await;
+            return refused(&db, refusal, FailedRequest {
+                app_id: &app_id,
+                user_id: &user_id,
+                request_type: "edit",
+                provider: served_provider,
+                model: &served_model,
+                prompt: "",
+                size: recorded_size(&edit_req.size, resolution),
+                quality: &edit_req.quality,
+                image_count: edit_req.n,
+                input_images_count: Some(edit_req.image.len() as u8),
+                response_time_ms: (worker::Date::now().as_millis() - start_time) as u32,
+                error: "",
+            }).await;
+        }
+    }
     
     for (i, image_bytes) in provider_response.images.iter().enumerate() {
         if !policy.store_images {
@@ -795,6 +892,15 @@ pub(crate) async fn record_failed_request(db: &D1Database, failed: FailedRequest
         }
         Err(e) => worker::console_log!("record_failed_request: prepare failed: {:?}", e),
     }
+}
+
+/// Ends a request the checks refused. It is logged by its code and its rule, never with its words.
+async fn refused(db: &D1Database, refusal: Refusal, request: FailedRequest<'_>) -> Result<Response> {
+    let _ = release_lock(request.app_id, request.user_id, db).await;
+    let told = refusal.told();
+    let error = format!("guard: {} {}", told.code, told.reason.unwrap_or_default());
+    record_failed_request(db, FailedRequest { error: error.trim_end(), ..request }).await;
+    refusal.to_response(Utc::now().timestamp())
 }
 
 /// The models a request is served by: those of its funding that can do what it asks, else those of its tier that can,

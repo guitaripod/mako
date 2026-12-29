@@ -18,7 +18,10 @@ use worker::{console_error, D1Database, Delay, Env, Fetch, Headers, HttpMetadata
 use super::check::{self, Checker, Findings, Picture, Reason, Scores, Stop};
 use super::flow::{Clock, Desk, NotPainted, Painted, Painter, Seen, Vault};
 use super::jobs::Made;
-use super::people::Device;
+use super::lookout::Lookout;
+use super::people::{self, Device};
+use super::policy::{self, GuardPolicy};
+use super::refusal::Refusal;
 use super::shop::{Holdings, Vouch};
 use crate::auth::AuthedUser;
 use crate::error::AppError;
@@ -26,7 +29,7 @@ use crate::handlers::credits::{premium_midgar_id, premium_tokens};
 use crate::midgar_token::Tier;
 use crate::providers::chain::ChainProvider;
 use crate::providers::needs::Resolution;
-use crate::providers::{self, ImageProvider, ProviderResponse, UnifiedEditRequest, UnifiedImageRequest};
+use crate::providers::{self, ImageProvider, ProviderResponse, Strict, UnifiedEditRequest, UnifiedImageRequest};
 use crate::storekit::{LedgerEntitlement, LedgerService};
 use crate::wallet::client::DoWallets;
 use crate::wallet::d1::D1Exec;
@@ -526,6 +529,58 @@ impl Vouch for TokenVouch<'_> {
 /// The wallets, where the Worker has them.
 pub fn wallets(env: &Env) -> Option<DoWallets> {
     env.durable_object("WALLET").ok().map(DoWallets)
+}
+
+/// The checks around one request of a tenant that has them (`lookout`), with the hands they reach the world through.
+pub struct Watch<'a> {
+    db: &'a D1Database,
+    policy: GuardPolicy,
+    checker: LiveChecker,
+    desk: AppleDesk<'a>,
+    app_id: &'a str,
+    person: String,
+    id: String,
+}
+
+impl<'a> Watch<'a> {
+    /// The checks of the caller's tenant once the caller may ask at all, or none for a tenant without them. Checks that
+    /// cannot be read are a closed door.
+    pub async fn open(req: &Request, env: &'a Env, db: &'a D1Database, auth: &'a AuthedUser) -> Result<Option<Watch<'a>>, Refusal> {
+        let policy = policy::checks(db, &auth.app_id).await.map_err(|e| {
+            console_error!("a tenant's checks cannot be read: {:?}", e);
+            Refusal::Unavailable
+        })?;
+        let Some(policy) = policy else { return Ok(None) };
+        let watch = Self {
+            db,
+            policy,
+            checker: LiveChecker::open(env, &auth.app_id)?,
+            desk: AppleDesk { env, token: super::door::device_token(req) },
+            app_id: &auth.app_id,
+            person: people::person_of(&auth.account),
+            id: Uuid::new_v4().to_string(),
+        };
+        watch.lookout().admit().await?;
+        Ok(Some(watch))
+    }
+
+    pub fn lookout(&self) -> Lookout<'_, D1Database, LiveChecker, AppleDesk<'a>> {
+        Lookout {
+            db: self.db,
+            checker: &self.checker,
+            desk: &self.desk,
+            policy: &self.policy,
+            app_id: self.app_id,
+            person: &self.person,
+            id: &self.id,
+            now: WorkerClock.now(),
+        }
+    }
+
+    /// How the models are asked: every filter on, and a rule they name is the answer.
+    pub fn strict(&self) -> Strict {
+        Strict { safety_identifier: safety_identifier(self.app_id, &self.person), passes_on_unclear: true }
+    }
 }
 
 /// The name OpenAI knows a person by: one that says nothing about them and is the same every time.

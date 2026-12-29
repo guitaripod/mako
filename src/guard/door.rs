@@ -211,7 +211,7 @@ impl Given {
 }
 
 fn strict(auth: &AuthedUser) -> Strict {
-    Strict { safety_identifier: live::safety_identifier(&auth.app_id, &people::person_of(&auth.account)) }
+    Strict { safety_identifier: live::safety_identifier(&auth.app_id, &people::person_of(&auth.account)), passes_on_unclear: false }
 }
 
 fn shape_of(aspect_ratio: Option<&str>, resolution: Option<&str>) -> std::result::Result<Resolution, AppError> {
@@ -310,7 +310,7 @@ async fn paint(req: &Request, caller: Caller<'_>, asked: Asked<'_>, wanted: Want
     }
 }
 
-fn device_token(req: &Request) -> Option<String> {
+pub(super) fn device_token(req: &Request) -> Option<String> {
     req.headers().get(live::DEVICE_HEADER).ok().flatten().map(|token| token.trim().to_string()).filter(|token| !token.is_empty())
 }
 
@@ -596,6 +596,12 @@ pub async fn run_cron(env: &Env, db: &D1Database) {
                 told += 1;
             }
         }
+        for app in policy::checked(db).await? {
+            for news in super::news::shut_out(db, &app.app_id, &app.slug, now).await? {
+                live::tell_phone(env, &news).await?;
+                told += 1;
+            }
+        }
         Ok::<u64, AppError>(told)
     };
     for (what, outcome) in [
@@ -623,7 +629,11 @@ pub async fn check_only(mut req: Request, ctx: RouteContext<()>) -> Result<Respo
         let body: serde_json::Value = req.json().await.map_err(|_| AppError::BadRequest("The body is no JSON".to_string()))?;
         let text = |name: &str| body.get(name).and_then(|v| v.as_str());
         let app_id = text("app_id").unwrap_or("tailscode");
-        let tenant = policy::load(&db, app_id).await?.ok_or_else(|| AppError::NotFound("This tenant has no guard".to_string()))?;
+        let guard = match policy::load(&db, app_id).await? {
+            Some(tenant) => Some(tenant.guard),
+            None => policy::checks(&db, app_id).await?,
+        };
+        let guard = guard.ok_or_else(|| AppError::NotFound("This tenant is not checked".to_string()))?;
         let checker = LiveChecker::open(&ctx.env, app_id)?;
         let given: Vec<&str> = body.get("given").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).collect();
         let made = text("made").map(|made| BASE64.decode(made)).transpose().map_err(|_| AppError::BadRequest("made is no base64".to_string()))?;
@@ -634,7 +644,7 @@ pub async fn check_only(mut req: Request, ctx: RouteContext<()>) -> Result<Respo
             Some(bytes) => Some(checker.look(None, &[Picture::Made(bytes)]).await?),
             None => None,
         };
-        let stop = before.before(&tenant.guard).or_else(|| after.as_ref().and_then(|after| after.after(&tenant.guard)));
+        let stop = before.before(&guard).or_else(|| after.as_ref().and_then(|after| after.after(&guard)));
         Ok(json!({
             "stopped": stop.map(|stop| json!({ "stage": stop.stage.as_str(), "reason": stop.reason.as_str(), "clear": stop.clear, "for_good": stop.for_good })),
             "words": before.words,
@@ -704,7 +714,7 @@ async fn rehearsed(env: &Env, db: &D1Database, asked: Rehearsal) -> std::result:
         facts: Vec::new(),
     };
     let chain = sold(env, db, app_id, &what).await?.chain;
-    let strict = Strict { safety_identifier: live::safety_identifier(app_id, "rehearsal") };
+    let strict = Strict { safety_identifier: live::safety_identifier(app_id, "rehearsal"), passes_on_unclear: false };
     let checker = LiveChecker::open(env, app_id)?;
     let clock = || worker::Date::now().as_millis() as i64;
     let started = clock();
