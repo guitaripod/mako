@@ -164,6 +164,14 @@ service = "midgar-identity"
 binding = "LEDGER"
 service = "midgar-ledger"
 
+# Cloud pictures (P6.145): the cron hands the ops service what Marcus should hear of (src/guard/news.rs), which tells his
+# phone. Needs the GUARD_INTERNAL_SECRET secret, the same value on midgar-ops; it also opens POST /internal/guard/check
+# for scripts/guard-check.sh. A tenant's own provider keys are the secrets OPENAI_API_KEY_<APP> and
+# GEMINI_API_KEY_<APP>, for example GEMINI_API_KEY_TAILSCODE; without them it uses the shared ones.
+[[services]]
+binding = "OPS"
+service = "midgar-ops"
+
 # Development configuration
 [env.development]
 vars = { ENVIRONMENT = "development" }

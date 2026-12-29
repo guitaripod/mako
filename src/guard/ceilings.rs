@@ -79,27 +79,12 @@ impl Level {
     }
 }
 
-/// A level that has just passed half of what it holds, which somebody should hear of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HalfSpent {
-    pub level: Level,
-    pub spent: i64,
-    pub ceiling: i64,
-}
-
-/// What reserving came to: room for it, with the levels that passed their half, or no room.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Reserved {
-    Yes(Vec<HalfSpent>),
-    Full,
-}
-
 const JOB: &str = "app_id = ?1 AND person = ?2 AND job_key = ?3 AND attempt = ?4";
 
-/// Reserves what a picture may cost on every level it counts against, all of them or none. The job's own row says what
+/// Reserves what a picture may cost on every level it counts against, all of them or none. False when one of them is full. The job's own row says what
 /// is reserved, written in the same transaction, so nothing can be reserved and forgotten, nor twice: it stands there as
 /// less than nothing while the levels are added to, which only this very transaction sees.
-pub async fn reserve(db: &impl D1Exec, job: &JobRef<'_>, class: Class, cost: i64, day: &str, ceilings: &Ceilings) -> Result<Reserved, AppError> {
+pub async fn reserve(db: &impl D1Exec, job: &JobRef<'_>, class: Class, cost: i64, day: &str, ceilings: &Ceilings) -> Result<bool, AppError> {
     let levels = class.levels();
     let rows: Vec<String> = levels.iter().map(|level| level.row(job.app_id)).collect();
     let mut decide = format!(
@@ -131,23 +116,7 @@ pub async fn reserve(db: &impl D1Exec, job: &JobRef<'_>, class: Class, cost: i64
     }
     batch.push(Stmt::new(&format!("UPDATE picture_jobs SET spend_held = -spend_held WHERE {JOB} AND spend_held < 0"), job.params()));
     let changed = db.batch_changes(&batch).await?;
-    if changed.first() != Some(&1) {
-        return Ok(Reserved::Full);
-    }
-    Ok(Reserved::Yes(half_spent(db, levels, job.app_id, day, cost, ceilings).await))
-}
-
-/// The levels this reservation carried over their half. Reading them is for an alert only, so a failure is no news.
-async fn half_spent(db: &impl D1Exec, levels: &[Level], app_id: &str, day: &str, cost: i64, ceilings: &Ceilings) -> Vec<HalfSpent> {
-    let mut found = Vec::new();
-    for level in levels {
-        let Ok(spent) = crate::spend::spent(db, &level.row(app_id), day).await else { continue };
-        let (spent, ceiling) = (spent as i64, level.of(ceilings));
-        if spent * 2 >= ceiling && (spent - cost) * 2 < ceiling {
-            found.push(HalfSpent { level: *level, spent, ceiling });
-        }
-    }
-    found
+    Ok(changed.first() == Some(&1))
 }
 
 /// The statements that put what a job really cost in place of what was reserved for it: its `micro_usd`, which is zero
@@ -211,7 +180,7 @@ mod tests {
         Ceilings { free: 0.1, given: 0.2, all: 0.3, sandbox: 0.05 }
     }
 
-    fn take(db: &LocalD1, person: &str, class: Class, cost: i64) -> Reserved {
+    fn take(db: &LocalD1, person: &str, class: Class, cost: i64) -> bool {
         painting(db, person, "job");
         block_on(reserve(db, &JobRef { app_id: "tailscode", person, key: "job", attempt: 1 }, class, cost, DAY, &small())).unwrap()
     }
@@ -223,20 +192,20 @@ mod tests {
     #[test]
     fn free_pictures_run_out_first_and_bought_ones_last() {
         let db = LocalD1::migrated();
-        assert!(matches!(take(&db, "a", Class::Free, 60_000), Reserved::Yes(_)));
-        assert_eq!(take(&db, "b", Class::Free, 60_000), Reserved::Full);
-        assert!(matches!(take(&db, "c", Class::Given, 60_000), Reserved::Yes(_)));
-        assert!(matches!(take(&db, "d", Class::Bought, 60_000), Reserved::Yes(_)));
+        assert!(take(&db, "a", Class::Free, 60_000));
+        assert!(!take(&db, "b", Class::Free, 60_000));
+        assert!(take(&db, "c", Class::Given, 60_000));
+        assert!(take(&db, "d", Class::Bought, 60_000));
         assert_eq!((level(&db, Level::Free), level(&db, Level::Given), level(&db, Level::All)), (60_000, 120_000, 180_000));
-        assert_eq!(take(&db, "e", Class::Given, 90_000), Reserved::Full);
-        assert!(matches!(take(&db, "f", Class::Bought, 90_000), Reserved::Yes(_)));
-        assert_eq!(take(&db, "g", Class::Bought, 90_000), Reserved::Full);
+        assert!(!take(&db, "e", Class::Given, 90_000));
+        assert!(take(&db, "f", Class::Bought, 90_000));
+        assert!(!take(&db, "g", Class::Bought, 90_000));
     }
 
     #[test]
     fn what_was_refused_reserves_nothing_anywhere() {
         let db = LocalD1::migrated();
-        assert_eq!(take(&db, "a", Class::Free, 250_000), Reserved::Full);
+        assert!(!take(&db, "a", Class::Free, 250_000));
         assert_eq!((level(&db, Level::Free), level(&db, Level::Given), level(&db, Level::All)), (0, 0, 0));
         assert_eq!(db.int("SELECT spend_held FROM picture_jobs WHERE person = 'a'", &[]), 0);
     }
@@ -246,7 +215,7 @@ mod tests {
         let db = LocalD1::migrated();
         take(&db, "a", Class::Free, 40_000);
         let job = JobRef { app_id: "tailscode", person: "a", key: "job", attempt: 1 };
-        assert_eq!(block_on(reserve(&db, &job, Class::Free, 40_000, DAY, &small())).unwrap(), Reserved::Full);
+        assert!(!block_on(reserve(&db, &job, Class::Free, 40_000, DAY, &small())).unwrap());
         assert_eq!((level(&db, Level::Free), level(&db, Level::All)), (40_000, 40_000));
         assert_eq!(db.int("SELECT spend_held FROM picture_jobs WHERE person = 'a'", &[]), 40_000);
     }
@@ -254,21 +223,10 @@ mod tests {
     #[test]
     fn purchases_that_cost_nothing_have_a_small_level_of_their_own() {
         let db = LocalD1::migrated();
-        assert!(matches!(take(&db, "a", Class::Sandbox, 40_000), Reserved::Yes(_)));
-        assert_eq!(take(&db, "b", Class::Sandbox, 40_000), Reserved::Full);
-        assert!(matches!(take(&db, "c", Class::Bought, 40_000), Reserved::Yes(_)));
+        assert!(take(&db, "a", Class::Sandbox, 40_000));
+        assert!(!take(&db, "b", Class::Sandbox, 40_000));
+        assert!(take(&db, "c", Class::Bought, 40_000));
         assert_eq!(level(&db, Level::Free), 0);
-    }
-
-    #[test]
-    fn passing_half_is_told_once_for_each_level() {
-        let db = LocalD1::migrated();
-        let Reserved::Yes(first) = take(&db, "a", Class::Free, 40_000) else { panic!() };
-        assert!(first.is_empty());
-        let Reserved::Yes(second) = take(&db, "b", Class::Free, 20_000) else { panic!() };
-        assert_eq!(second.iter().map(|half| half.level).collect::<Vec<_>>(), [Level::Free]);
-        let Reserved::Yes(third) = take(&db, "c", Class::Free, 20_000) else { panic!() };
-        assert!(third.iter().all(|half| half.level != Level::Free));
     }
 
     #[test]

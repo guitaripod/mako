@@ -9,7 +9,7 @@ use std::task::Poll;
 use futures::executor::block_on;
 
 use super::bank::{self, Helping, Source};
-use super::ceilings::{Class, HalfSpent};
+use super::ceilings::Class;
 use super::check::{Checker, Findings, Picture, Reason, Scores, Stage, Stop};
 use super::flow::*;
 use super::jobs::{self, Ask, Job, Kind, Made};
@@ -172,15 +172,6 @@ impl Shop for Plan<'_> {
     }
 }
 
-#[derive(Default)]
-struct Rung(RefCell<Vec<HalfSpent>>);
-
-impl Bell for Rung {
-    fn half_spent(&self, half: HalfSpent) {
-        self.0.borrow_mut().push(half);
-    }
-}
-
 /// A person with a balance, who agreed and whose device is known, in a world where everything answers.
 struct World {
     db: LocalD1,
@@ -190,7 +181,6 @@ struct World {
     clock: Hourglass,
     shelf: Shelf,
     desk: Counter,
-    bell: Rung,
     has_plan: Cell<bool>,
     is_sandbox: Cell<bool>,
     ledger_down: Cell<bool>,
@@ -211,7 +201,6 @@ impl World {
             clock: Hourglass(Cell::new(NOW)),
             shelf: Shelf::default(),
             desk: Counter { seen: Cell::new(Seen::Device(Device::Clear)), marked: RefCell::default() },
-            bell: Rung::default(),
             has_plan: Cell::new(false),
             is_sandbox: Cell::new(false),
             ledger_down: Cell::new(false),
@@ -260,7 +249,6 @@ impl World {
             painter: &self.model,
             desk: &self.desk,
             clock: &self.clock,
-            bell: &self.bell,
         };
         block_on(hands.run(order))
     }
@@ -508,7 +496,6 @@ fn a_full_day_takes_nothing_from_anybody_and_says_when_it_opens() {
     let Err(Refusal::Full { until }) = world.paint("b", "a cat") else { panic!() };
     assert_eq!(until, next_day(NOW));
     assert_eq!((world.balance(), world.model.asked.get()), (84, 1));
-    assert_eq!(world.bell.0.borrow().len(), 1);
     world.clock.0.set(next_day(NOW));
     assert_eq!(code(&world.paint("b", "a cat")), "painted");
 }

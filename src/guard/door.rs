@@ -13,7 +13,7 @@ use worker::{D1Database, Env, Request, Response, Result, RouteContext};
 use super::ceilings;
 use super::flow::{self, Clock, Hands, Order, Shop};
 use super::jobs::{self, Ask, Job, Kind, State};
-use super::live::{self, AppleDesk, ChainPainter, LedgerHoldings, LiveChecker, LogBell, R2Vault, TokenVouch, Wanted, WorkerClock};
+use super::live::{self, AppleDesk, ChainPainter, LedgerHoldings, LiveChecker, R2Vault, TokenVouch, Wanted, WorkerClock};
 use super::people::{self, Person};
 use super::policy::{self, Tenant};
 use super::purse::{AnyPurse, Purse};
@@ -281,9 +281,8 @@ async fn paint(req: &Request, caller: Caller<'_>, asked: Asked<'_>, wanted: Want
         };
         let painter = ChainPainter { db, app_id: &auth.app_id, chain, wanted, images: u32::from(asked.images), resolution: asked.resolution };
         let desk = AppleDesk { env, token: device_token(req) };
-        let bell = LogBell { app_id: &auth.app_id };
         let hands =
-            Hands { db, purse: &purse, checker: &checker, shop: &shop, vault: &vault, painter: &painter, desk: &desk, clock: &clock, bell: &bell };
+            Hands { db, purse: &purse, checker: &checker, shop: &shop, vault: &vault, painter: &painter, desk: &desk, clock: &clock };
         let order = Order {
             tenant,
             ask: Ask {
@@ -568,7 +567,8 @@ async fn standing(env: &Env, db: &D1Database, auth: &AuthedUser, tenant: &Tenant
     })
 }
 
-/// Cron: gives back what lost pictures held and forgets what is older than it is kept for. Each part logs its own failure
+/// Cron: gives back what lost pictures held, hands on what Marcus should hear of and forgets what is older than it is kept
+/// for. Each part logs its own failure
 /// and the others still run.
 pub async fn run_cron(env: &Env, db: &D1Database) {
     let (now, wallets) = (WorkerClock.now(), live::wallets(env));
@@ -585,8 +585,20 @@ pub async fn run_cron(env: &Env, db: &D1Database) {
         }
         Ok::<u64, AppError>(settled)
     };
+    let told = async {
+        let mut told = 0;
+        for app in policy::guarded(db).await? {
+            let Some(tenant) = policy::load(db, &app.app_id).await? else { continue };
+            for news in super::news::gather(db, &tenant, &app.slug, now).await? {
+                live::tell_phone(env, &news).await?;
+                told += 1;
+            }
+        }
+        Ok::<u64, AppError>(told)
+    };
     for (what, outcome) in [
         ("lost pictures settled", settled.await),
+        ("pieces of news handed on", told.await),
         ("old pictures forgotten", jobs::forget(db, now).await),
         ("old refusals forgotten", strikes::forget(db, now).await),
     ] {

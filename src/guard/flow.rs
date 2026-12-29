@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use futures::future::{select, Either};
 
 use super::bank::{self, Helping};
-use super::ceilings::{self, Class, HalfSpent, Reserved};
+use super::ceilings::{self, Class};
 use super::check::{Checker, Picture, Stop};
 use super::jobs::{self, Ask, Begun, End, Finish, Job, JobRef, Made};
 use super::people::{self, Device, Person};
@@ -85,11 +85,6 @@ pub trait Shop {
     async fn helpings(&self, person: &Person) -> Result<Vec<Helping>, AppError>;
 }
 
-/// Who is to hear that a day's ceiling is half spent.
-pub trait Bell {
-    fn half_spent(&self, half: HalfSpent);
-}
-
 /// A guarded request.
 #[derive(Debug, Clone, Copy)]
 pub struct Order<'a> {
@@ -105,7 +100,7 @@ pub struct Order<'a> {
 }
 
 /// The hands a request works with.
-pub struct Hands<'a, D, P, C, S, V, A, K, T, B> {
+pub struct Hands<'a, D, P, C, S, V, A, K, T> {
     pub db: &'a D,
     pub purse: &'a P,
     pub checker: &'a C,
@@ -114,7 +109,6 @@ pub struct Hands<'a, D, P, C, S, V, A, K, T, B> {
     pub painter: &'a A,
     pub desk: &'a K,
     pub clock: &'a T,
-    pub bell: &'a B,
 }
 
 /// How a picture is paid for.
@@ -213,7 +207,7 @@ fn wrong(message: String) -> Refusal {
     Refusal::Other(AppError::BadRequest(message))
 }
 
-impl<D: D1Exec, P: Purse, C: Checker, S: Shop, V: Vault, A: Painter, K: Desk, T: Clock, B: Bell> Hands<'_, D, P, C, S, V, A, K, T, B> {
+impl<D: D1Exec, P: Purse, C: Checker, S: Shop, V: Vault, A: Painter, K: Desk, T: Clock> Hands<'_, D, P, C, S, V, A, K, T> {
     /// Paints a picture, or answers with the one this name already stands for.
     pub async fn run(&self, order: &Order<'_>) -> Result<Job, Refusal> {
         let guard = &order.tenant.guard;
@@ -359,9 +353,8 @@ impl<D: D1Exec, P: Purse, C: Checker, S: Shop, V: Vault, A: Painter, K: Desk, T:
     /// Takes the day's money, the helping and the credits, in that order, so a full day takes nothing from anybody.
     async fn take(&self, order: &Order<'_>, job: &JobRef<'_>, funding: &Funding, short: Refusal) -> Result<(), Trouble> {
         let now = self.clock.now();
-        match ceilings::reserve(self.db, job, funding.class, order.micro_usd, &day(now), &order.tenant.guard.ceilings).await? {
-            Reserved::Full => return Err(Refusal::Full { until: next_day(now) }.into()),
-            Reserved::Yes(halves) => halves.into_iter().for_each(|half| self.bell.half_spent(half)),
+        if !ceilings::reserve(self.db, job, funding.class, order.micro_usd, &day(now), &order.tenant.guard.ceilings).await? {
+            return Err(Refusal::Full { until: next_day(now) }.into());
         }
         if let Some((helping, units)) = &funding.helping {
             if !bank::hold(self.db, job, helping, *units).await? {

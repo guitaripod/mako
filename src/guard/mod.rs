@@ -15,6 +15,7 @@ pub mod door;
 pub mod flow;
 pub mod jobs;
 pub mod live;
+pub mod news;
 pub mod people;
 pub mod policy;
 pub mod purse;

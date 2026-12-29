@@ -216,6 +216,22 @@ pub async fn load(db: &impl D1Exec, app_id: &str) -> Result<Option<Tenant>, AppE
     Ok(Some(Tenant { app_id: app_id.to_string(), guard, plans: PicturePlans::read(text(row, "picture_plans"))? }))
 }
 
+/// A tenant behind the guard and the name my other services know its app by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guarded {
+    pub app_id: String,
+    pub slug: String,
+}
+
+/// Every tenant behind the guard.
+pub async fn guarded(db: &impl D1Exec) -> Result<Vec<Guarded>, AppError> {
+    let rows = db
+        .rows("SELECT app_id, COALESCE(NULLIF(registry_slug, ''), app_id) AS slug FROM apps WHERE TRIM(COALESCE(image_guard, '')) <> '' ORDER BY app_id", &[])
+        .await?;
+    let of = |row: &Value, name: &str| text(row, name).unwrap_or_default().to_string();
+    Ok(rows.iter().map(|row| Guarded { app_id: of(row, "app_id"), slug: of(row, "slug") }).collect())
+}
+
 /// Refuses what a guarded tenant was never given. Its row names all it may do; a tenant without a guard does what it
 /// always did, whatever its row says.
 pub async fn refuse_unless_offered(db: &impl D1Exec, app_id: &str, capability: &str) -> Result<(), AppError> {
@@ -276,7 +292,7 @@ mod tests {
         assert!(!tailscode.guard.public);
         assert_eq!((tailscode.plans.monthly.pictures, tailscode.plans.monthly.keep, tailscode.plans.once.pictures), (20, 60, 50));
         assert_eq!(tailscode.plans.monthly.products.len(), 2);
-        assert_eq!(db.int("SELECT COUNT(*) FROM apps WHERE image_guard IS NOT NULL", &[]), 1);
+        assert_eq!(block_on(guarded(&db)).unwrap(), [Guarded { app_id: "tailscode".into(), slug: "tailscode".into() }]);
         assert_eq!(block_on(load(&db, "pixie")).unwrap(), None);
         assert_eq!(block_on(load(&db, "nobody")).unwrap(), None);
     }

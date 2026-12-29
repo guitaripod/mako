@@ -13,11 +13,10 @@ use js_sys::{JsString, Uint8Array, JSON};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
-use worker::{console_error, console_log, D1Database, Delay, Env, Fetch, Headers, HttpMetadata, Method, Request, RequestInit};
+use worker::{console_error, D1Database, Delay, Env, Fetch, Headers, HttpMetadata, Method, Request, RequestInit};
 
-use super::ceilings::HalfSpent;
 use super::check::{self, Checker, Findings, Picture, Reason, Scores, Stop};
-use super::flow::{Bell, Clock, Desk, NotPainted, Painted, Painter, Seen, Vault};
+use super::flow::{Clock, Desk, NotPainted, Painted, Painter, Seen, Vault};
 use super::jobs::Made;
 use super::people::Device;
 use super::shop::{Holdings, Vouch};
@@ -81,14 +80,23 @@ impl Clock for WorkerClock {
     }
 }
 
-/// Says in the log that a ceiling is half spent. Ops reads the same figures itself and is who tells Marcus.
-pub struct LogBell<'a> {
-    pub app_id: &'a str,
-}
+/// Where the ops service takes news for Marcus's phone.
+const NOTICE_URL: &str = "https://ops.internal/internal/cloud/notice";
 
-impl Bell for LogBell<'_> {
-    fn half_spent(&self, half: HalfSpent) {
-        console_log!("cloud pictures of {}: half of today's ceiling is spent: {:?}", self.app_id, half);
+/// Hands a piece of news to the ops service, which tells the phone each one once. Without its binding or the secret there
+/// is nobody to tell.
+pub async fn tell_phone(env: &Env, news: &super::news::News) -> Result<(), AppError> {
+    let (Ok(ops), Ok(secret)) = (env.service("OPS"), env.secret(crate::internal::GUARD_SECRET)) else { return Ok(()) };
+    let headers = Headers::new();
+    headers.set(crate::internal::HEADER, &secret.to_string())?;
+    headers.set("Content-Type", "application/json")?;
+    let body = serde_json::to_string(news).map_err(|e| AppError::InternalError(e.to_string()))?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post).with_headers(headers).with_body(Some(body.into()));
+    let answer = ops.fetch(NOTICE_URL, Some(init)).await?;
+    match answer.status_code() {
+        200..=299 => Ok(()),
+        status => Err(AppError::InternalError(format!("ops answered {status} to a notice"))),
     }
 }
 
