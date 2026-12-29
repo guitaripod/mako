@@ -2,20 +2,32 @@
 /**
  * How long a guarded picture takes, by size: it has pictures made for real through `POST /internal/guard/rehearse`, which
  * keeps nothing and counts against nobody, and prints the median and the slowest tenth of each size with what they cost.
- * The `seconds` an app is told in src/image_models.rs come from here. Twenty of each size cost about four dollars.
+ * The `seconds` an app is told in src/image_models.rs come from here.
  *
- *   GUARD_INTERNAL_SECRET=… node scripts/picture-times.mjs [--count 20] [--sizes 1K,2K,4K] [--app tailscode]
+ * Every picture is paid for. Alone it makes one at 1K, which shows that the way works; a median worth writing down takes
+ * twenty of a size, about a dollar at 1K and 2K and two and a half at 4K, and is run only when the timing itself is in
+ * question. What a run may cost is printed first, and one over half a dollar is refused without `--spend` naming as much.
+ *
+ *   GUARD_INTERNAL_SECRET=… node scripts/picture-times.mjs [--count 1] [--sizes 1K] [--app tailscode] [--spend 1.20]
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const option = (name, standard) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : standard);
-const COUNT = Number(option("--count", "20"));
-const SIZES = option("--sizes", "1K,2K,4K").split(",");
+const COUNT = Number(option("--count", "1"));
+const SIZES = option("--sizes", "1K").split(",");
 const APP = option("--app", "tailscode");
 const BASE = option("--base", "https://openai-image-proxy.guitaripod.workers.dev");
 const AT_ONCE = 4;
+const MOST_USD = { "1K": 0.06, "2K": 0.06, "4K": 0.123 };
+const UNASKED_USD = 0.5;
+const most = SIZES.reduce((sum, size) => sum + COUNT * (MOST_USD[size] ?? MOST_USD["4K"]), 0);
+console.log(`${COUNT} each of ${SIZES.join(", ")}: at most $${most.toFixed(2)}`);
+if (most > Math.max(UNASKED_USD, Number(option("--spend", "0")))) {
+  console.error(`Not run. Say --spend ${(Math.ceil(most * 10) / 10).toFixed(1)} if the timing itself is what is in question.`);
+  process.exit(2);
+}
 const HERE = dirname(fileURLToPath(import.meta.url));
 const words = readFileSync(join(HERE, "guard-check/harmless.txt"), "utf8").split("\n").filter((line) => line && !line.startsWith("#"));
 
