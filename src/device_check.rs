@@ -107,8 +107,8 @@ impl DeviceCheckConfig {
     /// A token is valid for exactly one environment, so the wrong host returns a
     /// non-2xx while the right host returns 2xx. Success = any host returns 2xx.
     /// A forged/expired token gets a non-2xx from BOTH hosts => 400 (reject, no
-    /// grant). If Apple is never reached on any host (transport error or 429
-    /// throttle), the device is NOT at fault => 500 so the client retries, rather
+    /// grant). If a host could not say (transport error, 429 throttle or a 5xx of
+    /// Apple's own), the device is NOT at fault => 500 so the client retries, rather
     /// than a permanent 400 deny of a legitimate paying device.
     pub async fn validate_device(&self, jwt: &str, device_token: &str) -> std::result::Result<&'static str, AppError> {
         let mut saw_http_response = false;
@@ -130,8 +130,8 @@ impl DeviceCheckConfig {
             if (200..300).contains(&status) {
                 return Ok(base);
             }
-            if status == 429 {
-                console_log!("DeviceCheck throttled (429) on {}", base);
+            if is_apples_own_trouble(status) {
+                console_log!("DeviceCheck unavailable ({}) on {}", status, base);
                 saw_unavailable = true;
                 continue;
             }
@@ -186,8 +186,13 @@ impl DeviceCheckConfig {
     }
 }
 
-/// How a DeviceCheck round that found no 2xx ends. A token is valid on exactly one Apple host, so a throttled (429) or
-/// unreachable host may be the device's own: any such answer makes the failure retryable (500) rather than a permanent
+/// Whether an answer says something of Apple's server and nothing of the device.
+pub fn is_apples_own_trouble(status: u16) -> bool {
+    status == 429 || status >= 500
+}
+
+/// How a DeviceCheck round that found no 2xx ends. A token is valid on exactly one Apple host, so a throttled (429),
+/// broken (5xx) or unreachable host may be the device's own: any such answer makes the failure retryable (500) rather than a permanent
 /// 400, which only a round where every host answered with a rejection earns.
 pub fn validation_outcome(saw_http_response: bool, saw_unavailable: bool, last_status: u16) -> std::result::Result<(), AppError> {
     if saw_unavailable || !saw_http_response {

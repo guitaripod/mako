@@ -826,7 +826,7 @@ mod tests {
 #[cfg(test)]
 mod registration_guard_tests {
     use super::{body_too_large};
-    use crate::device_check::validation_outcome;
+    use crate::device_check::{is_apples_own_trouble, validation_outcome};
     use crate::error::AppError;
 
     #[test]
@@ -834,6 +834,12 @@ mod registration_guard_tests {
         assert!(matches!(validation_outcome(true, true, 400), Err(AppError::InternalError(_))));
         assert!(matches!(validation_outcome(false, true, 0), Err(AppError::InternalError(_))));
         assert!(matches!(validation_outcome(true, false, 400), Err(AppError::BadRequest(_))));
+    }
+
+    #[test]
+    fn a_failure_of_apples_own_is_never_held_against_the_device() {
+        assert!([429, 500, 502, 503, 504].into_iter().all(is_apples_own_trouble));
+        assert!(![400, 401, 403, 404].into_iter().any(is_apples_own_trouble));
     }
 
     #[test]
