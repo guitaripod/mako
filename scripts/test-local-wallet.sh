@@ -74,7 +74,7 @@ stop_server() {
 }
 
 start_server() {
-  npx wrangler dev --local --test-scheduled --config "$CONFIG" --config "$IDENTITY_CONFIG" --config "$LEDGER_CONFIG" --persist-to "$STATE" --port "$PORT" >>"$LOG" 2>&1 &
+  $WRANGLER dev --local --test-scheduled --config "$CONFIG" --config "$IDENTITY_CONFIG" --config "$LEDGER_CONFIG" --persist-to "$STATE" --port "$PORT" >>"$LOG" 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 1 240); do
     if curl -s -o /dev/null "$BASE/docs"; then

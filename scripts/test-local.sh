@@ -48,8 +48,18 @@ trap cleanup EXIT
 export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/mako-target}"
 
+if [ -z "${WRANGLER:-}" ]; then
+  WRANGLER="$ROOT/../gateway/node_modules/.bin/wrangler"
+  [ -x "$WRANGLER" ] || WRANGLER="npx wrangler"
+fi
+
+if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+  echo "FAIL  something else answers on port $PORT; name a free one with PORT="
+  exit 1
+fi
+
 wrangler_local() {
-  npx wrangler "$@" --config "$CONFIG" --persist-to "$STATE"
+  $WRANGLER "$@" --config "$CONFIG" --persist-to "$STATE"
 }
 
 sql_file() {
@@ -61,12 +71,16 @@ sql_json() {
 }
 
 sql_value() {
-  sql_json "$1" | python3 -I -c '
-import json, sys
-data = json.load(sys.stdin)
-rows = data[0]["results"] if data else []
-print(list(rows[0].values())[0] if rows else "")
-'
+  case "$1" in
+    SELECT*) ;;
+    *) sql_json "$1"; return ;;
+  esac
+  python3 -I -c '
+import glob, sqlite3, sys
+files = [path for path in glob.glob(sys.argv[1] + "/v3/d1/*/*.sqlite") if not path.endswith("metadata.sqlite")]
+row = sqlite3.connect(f"file:{files[0]}?mode=ro", uri=True, timeout=20).execute(sys.argv[2]).fetchone()
+print("" if row is None else row[0])
+' "$STATE" "$1" 2>>"$LOG"
 }
 
 json_get() {
@@ -162,19 +176,22 @@ minted_token() {
 rm -rf "$STATE"
 mkdir -p "$STATE"
 
+MIGRATIONS="$IDENTITY_DIR/migrations.sql"
 for migration in $(ls migrations/*.sql | sort); do
-  if ! sql_file "$migration"; then
-    echo "FAIL  migration $migration did not apply (see $LOG)"
-    tail -20 "$LOG"
-    exit 1
-  fi
-done
+  cat "$migration"
+  echo
+done > "$MIGRATIONS"
+if ! sql_file "$MIGRATIONS"; then
+  echo "FAIL  the migrations did not apply (see $LOG)"
+  tail -20 "$LOG"
+  exit 1
+fi
 echo "PASS  all migrations applied in order to a fresh local D1"
 
 SEED="$(mktemp -t mako-local-seed.XXXXXX)"
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 key_hash() {
-  printf %s "$1" | shasum -a 256 | cut -d' ' -f1
+  printf %s "$1" | openssl dgst -sha256 -r | cut -d' ' -f1
 }
 cat > "$SEED" <<EOF
 INSERT INTO users (id, provider, provider_id, name, api_key_hash, created_at, updated_at, app_id) VALUES
@@ -248,7 +265,7 @@ if ! prepare_local_google; then
   echo "FAIL  could not make the throwaway Google service account"
   exit 1
 fi
-npx wrangler dev --local --test-scheduled --config "$CONFIG" --config "$IDENTITY_CONFIG" --config "$LEDGER_CONFIG" --persist-to "$STATE" --port "$PORT" >"$LOG" 2>&1 &
+$WRANGLER dev --local --test-scheduled --config "$CONFIG" --config "$IDENTITY_CONFIG" --config "$LEDGER_CONFIG" --persist-to "$STATE" --port "$PORT" >"$LOG" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 240); do
   if curl -s -o /dev/null "$BASE/docs"; then
@@ -285,7 +302,7 @@ check "the purge kept the fresh image's R2 object" 200 "$(image_status u-scrub/i
 check "the purge kept the fresh image's reports" 1 "$(sql_value "SELECT COUNT(*) FROM image_reports WHERE image_id = 'img-fresh'")"
 check "the purge kept the expired image of pixie, which has not opted in" 1 "$(sql_value "SELECT COUNT(*) FROM stored_images WHERE id = 'img-pixie-old'")"
 check "the purge kept pixie's R2 object" 200 "$(image_status u-pixie/img-pixie-old.png)"
-check "only the tenant the test opted in has purge_expired_images set" 1 "$(sql_value "SELECT COUNT(*) FROM apps WHERE purge_expired_images = 1")"
+check "only Tailscode and the tenant the test opted in have purge_expired_images set" "scrubme tailscode" "$(sql_value "SELECT GROUP_CONCAT(app_id, ' ') FROM (SELECT app_id FROM apps WHERE purge_expired_images = 1 ORDER BY app_id)")"
 check "the purge kept the expired image of a tenant that has not opted in" 1 "$(sql_value "SELECT COUNT(*) FROM stored_images WHERE id = 'img-default-old'")"
 check "the purge kept that tenant's R2 object" 200 "$(image_status u-pixie/img-default-old.png)"
 check "the scrubbed tenant's other images are untouched by the purge" 2 "$(sql_value "SELECT COUNT(*) FROM stored_images WHERE app_id = 'scrubme'")"
@@ -335,7 +352,7 @@ check "anonymous registration succeeds" 200 "$STATUS"
 NEW_KEY="$(json_get api_key)"
 NEW_ID="$(json_get user_id)"
 check "the users table has no plaintext key column" 0 "$(sql_value "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'api_key'")"
-check "a new user stores the key hash" "$(printf %s "$NEW_KEY" | shasum -a 256 | cut -d' ' -f1)" "$(sql_value "SELECT api_key_hash FROM users WHERE id = '$NEW_ID'")"
+check "a new user stores the key hash" "$(key_hash "$NEW_KEY")" "$(sql_value "SELECT api_key_hash FROM users WHERE id = '$NEW_ID'")"
 call GET /v1/credits/balance "$NEW_KEY"
 check "a new user's key authenticates" 200 "$STATUS"
 register_local_device() {
@@ -352,7 +369,7 @@ for key in "$NEW_KEY" "$SECOND_KEY" "$THIRD_KEY"; do
 done
 check "the three logins hold three different keys" 3 "$(printf '%s\n' "$NEW_KEY" "$SECOND_KEY" "$THIRD_KEY" | sort -u | wc -l | tr -d ' ')"
 check "extra logins add key rows and never replace the account's first key" 2 "$(sql_value "SELECT COUNT(*) FROM api_keys WHERE user_id = '$NEW_ID'")"
-check "the key table stores the hash of the second key" 1 "$(sql_value "SELECT COUNT(*) FROM api_keys WHERE key_hash = '$(printf %s "$SECOND_KEY" | shasum -a 256 | cut -d' ' -f1)'")"
+check "the key table stores the hash of the second key" 1 "$(sql_value "SELECT COUNT(*) FROM api_keys WHERE key_hash = '$(key_hash "$SECOND_KEY")'")"
 check "no plaintext key is stored in the key table" 0 "$(sql_value "SELECT COUNT(*) FROM api_keys WHERE key_hash IN ('$SECOND_KEY', '$THIRD_KEY')")"
 check "using a key stamps last_used_at" 2 "$(sql_value "SELECT COUNT(*) FROM api_keys WHERE user_id = '$NEW_ID' AND last_used_at IS NOT NULL")"
 call DELETE /v1/identity "$SECOND_KEY"
