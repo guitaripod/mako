@@ -573,6 +573,16 @@ fn a_closed_catalog_paints_nothing_but_still_hands_out_what_was_painted() {
 }
 
 #[test]
+fn a_tester_is_served_before_everybody_else_is() {
+    let mut world = World::new(105);
+    world.tenant.guard.open = false;
+    world.tenant.guard.testers = vec!["somebody-else".into()];
+    assert_eq!(code(&world.paint("a", "a cat")), "provider_unavailable");
+    world.tenant.guard.testers.push(PERSON.into());
+    assert_eq!(code(&world.paint("a", "a cat")), "painted");
+}
+
+#[test]
 fn a_slow_picture_keeps_its_lease_and_one_taken_for_lost_is_not_handed_over() {
     let world = World::new(105);
     world.model.slow_for.set(10);

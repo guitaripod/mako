@@ -2501,6 +2501,7 @@ components:
           properties:
             open: { type: boolean, description: Whether anything is painted at all }
             balance: { type: integer, description: Pictures bought or given }
+            bought: { type: integer, description: How many of the balance were bought in packs; they are spent last }
             plan:
               type: object
               nullable: true

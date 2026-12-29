@@ -481,6 +481,8 @@ pub struct Standing {
     pub open: bool,
     /// The pictures in the wallet: bought, given to start with and from a single payment.
     pub balance: i64,
+    /// How many of those were bought in packs. They are spent last.
+    pub bought: i64,
     /// The same as credits, read after whatever was still to be given had been.
     #[serde(skip)]
     pub credits: i32,
@@ -542,8 +544,9 @@ async fn standing(env: &Env, db: &D1Database, auth: &AuthedUser, tenant: &Tenant
     let has_room = flow::plan_funding(1, credits_each, &helpings, totals, &known)
         .is_none_or(|funding| ceilings::has_room(&spent, funding.class, most_micro_usd(Resolution::OneK), &tenant.guard.ceilings));
     Ok(Standing {
-        open: tenant.guard.open,
+        open: tenant.guard.is_open_to(person),
         balance: totals.balance.max(0) / credits_each.max(1),
+        bought: totals.balance.min(totals.purchased).max(0) / credits_each.max(1),
         credits: totals.balance.clamp(0, i64::from(i32::MAX)) as i32,
         plan: helpings.first().map(|helping| PlanStanding {
             left: helping.left,

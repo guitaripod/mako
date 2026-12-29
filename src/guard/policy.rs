@@ -15,8 +15,10 @@ const MICRO_PER_USD: f64 = 1_000_000.0;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GuardPolicy {
-    /// Off, nothing is painted for this tenant and its catalog is empty.
+    /// Off, nothing is painted for this tenant and its catalog is empty, except for its testers.
     pub open: bool,
+    /// Who is served while the tenant is not open yet, as `people::person_of` names them.
+    pub testers: Vec<String>,
     /// The version of the consent a person must have given, 0 for none.
     pub consent: i64,
     /// Whether a person's device must have been asked for at Apple once, so who was shut out for good stays out.
@@ -93,12 +95,13 @@ impl Default for GuardPolicy {
     fn default() -> Self {
         Self {
             open: true,
+            testers: Vec::new(),
             consent: 0,
             device: false,
             public: false,
             pictures: 4,
             inputs: 6,
-            attached_bytes: 24_000_000,
+            attached_bytes: 12_000_000,
             characters: 4000,
             hourly: 30,
             daily: 120,
@@ -147,6 +150,11 @@ fn limits(defaults: &[(&str, f64)]) -> BTreeMap<String, f64> {
 }
 
 impl GuardPolicy {
+    /// Whether pictures are made for this person.
+    pub fn is_open_to(&self, person: &str) -> bool {
+        self.open || self.testers.iter().any(|tester| tester == person)
+    }
+
     /// The tenant's guard, or none for a tenant without one. Anything unreadable is an error, never "none".
     pub fn read(raw: Option<&str>) -> Result<Option<Self>, AppError> {
         let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else { return Ok(None) };

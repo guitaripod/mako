@@ -7,6 +7,7 @@ use worker::{D1Database, Request, Response, Result, RouteContext};
 use crate::auth;
 use crate::edits::{self, EditPricing, Tier};
 use crate::error::AppError;
+use crate::guard::people::person_of;
 use crate::guard::policy::GuardPolicy;
 use crate::providers::needs::{Needs, Resolution, SHAPES};
 
@@ -27,7 +28,7 @@ pub async fn list(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     };
     match tiers(&db, &auth.app_id).await {
         Ok(tiers) => {
-            let is_shut = guard.as_ref().is_some_and(|guard| !guard.open);
+            let is_shut = guard.as_ref().is_some_and(|guard| !guard.is_open_to(&person_of(&auth.account)));
             let offered = if is_shut { &[][..] } else { &tiers[..] };
             let models: Vec<Value> = offered.iter().map(|tier| guarded(described(tier, quotes_sizes), guard.as_ref())).collect();
             let mut response = Response::from_json(&json!({ "models": models }))?;
@@ -59,12 +60,29 @@ async fn tiers(db: &D1Database, app_id: &str) -> std::result::Result<Vec<Tier>, 
     Ok(tiers)
 }
 
-/// What a guarded tenant's tier is told beside the rest: how many pictures it reads, and that nothing is shown before it
-/// has been looked at.
+/// The median seconds from the ask to the picture in a guarded tenant's hands, both checks among them, as
+/// `scripts/picture-times.mjs` measured on 2026-12-29.
+fn guarded_seconds(size: Resolution) -> u32 {
+    match size {
+        Resolution::OneK => 11,
+        Resolution::TwoK => 15,
+        Resolution::FourK => 23,
+    }
+}
+
+/// What a guarded tenant's tier is told beside the rest: how many pictures it reads, that nothing is shown before it has
+/// been looked at, and how long each size takes.
 fn guarded(mut model: Value, guard: Option<&GuardPolicy>) -> Value {
     if let Some(guard) = guard {
         model["references"] = json!(guard.inputs);
         model["sketches"] = json!(false);
+        model["seconds"] = json!(guarded_seconds(Resolution::OneK));
+        let sizes = model["controls"].as_array_mut().into_iter().flatten().filter(|control| control["id"] == "resolution");
+        for option in sizes.filter_map(|control| control["options"].as_array_mut()).flatten() {
+            if let Some(size) = Resolution::ALL.into_iter().find(|size| option["value"] == size.name()) {
+                option["seconds"] = json!(guarded_seconds(size));
+            }
+        }
     }
     model
 }
@@ -167,6 +185,17 @@ mod tests {
         assert_eq!(guarded(described(&tier, true), None)["sketches"], true);
         let behind = guarded(described(&tier, true), Some(&GuardPolicy::default()));
         assert_eq!((&behind["sketches"], &behind["references"]), (&json!(false), &json!(6)));
+    }
+
+    #[test]
+    fn behind_the_guard_every_size_says_how_long_it_takes() {
+        let chain = r#"["gemini-nano-banana-3","gpt-image-2:medium"]"#;
+        let tier = Tier { name: "standard".into(), edits: 1, chain: parse_chain(chain).unwrap(), free_chain: Vec::new() };
+        let seconds = |model: &Value| -> Vec<Value> {
+            model["controls"][0]["options"].as_array().unwrap().iter().map(|option| option["seconds"].clone()).collect()
+        };
+        assert_eq!(seconds(&guarded(described(&tier, true), Some(&GuardPolicy::default()))), [json!(11), json!(15), json!(23)]);
+        assert_eq!(seconds(&guarded(described(&tier, true), None)), [Value::Null, Value::Null, Value::Null]);
     }
 
     #[test]

@@ -215,7 +215,7 @@ impl<D: D1Exec, P: Purse, C: Checker, S: Shop, V: Vault, A: Painter, K: Desk, T:
         if let Some(standing) = jobs::standing(self.db, &order.ask, self.clock.now()).await? {
             return answer(standing);
         }
-        if !guard.open {
+        if !guard.is_open_to(order.ask.person) {
             return Err(Refusal::PainterDown);
         }
         let person = self.admit(order).await?;

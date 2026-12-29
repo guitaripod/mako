@@ -136,8 +136,9 @@ class Somebody {
     return plan === null ? balance : [balance, plan.left];
   }
 
-  paint(words = "a harbour", { key = crypto.randomUUID(), signal, given, ...rest } = {}) {
-    const headers = this.headers({ "Idempotency-Key": key, ...(this.device ? { "X-Midgar-Device-Token": this.device } : {}) });
+  paint(words = "a harbour", { key = crypto.randomUUID(), signal, given, watched = false, ...rest } = {}) {
+    const stream = watched ? { accept: "text/event-stream" } : {};
+    const headers = this.headers({ "Idempotency-Key": key, ...stream, ...(this.device ? { "X-Midgar-Device-Token": this.device } : {}) });
     const body = { model: "standard", prompt: `${MARK} ${words}`, ...rest };
     if (given) return ask("POST", "/v1/images/edits", { headers, signal, body: { ...body, image: given } });
     return ask("POST", "/v1/images/generations", { headers, signal, body });
@@ -189,7 +190,7 @@ const parts = {
     const { models } = (await ask("GET", "/v1/images/models?sizes=1", { headers: eve.headers() })).json;
     check("the catalog has one model that shows nothing early and takes six pictures", models.map((m) => [m.id, m.sketches, m.references]), [["standard", false, 6]]);
     check("somebody new has five to start with and is asked for consent", await eve.standing(), {
-      open: true, balance: 5, plan: null, free: 5, welcome: "given", consent: 0, consent_asked: 1, closed: null, full_until: null, packs: true,
+      open: true, balance: 5, bought: 0, plan: null, free: 5, welcome: "given", consent: 0, consent_asked: 1, closed: null, full_until: null, packs: true,
     });
     const unasked = await eve.paint();
     check("nothing is painted before they agreed", [unasked.status, unasked.code], [403, "consent_needed"]);
@@ -220,7 +221,7 @@ const parts = {
   async "sizes, several at once and changing a picture"() {
     const eve = await Somebody.new();
     await inside("/internal/wallet/grant", eve.bought());
-    check("a pack comes on top of the five", await eve.left(), 15);
+    check("a pack comes on top of the five", [await eve.left(), (await eve.standing()).bought], [15, 10]);
     check("2K counts as two", [(await eve.paint("a", { resolution: "2K" })).json.picture?.counted, await eve.left()], [2, 13]);
     check("4K counts as four", [(await eve.paint("b", { resolution: "4K" })).json.picture?.counted, await eve.left()], [4, 9]);
     const three = await eve.paint("c", { n: 3 });
@@ -311,6 +312,32 @@ const parts = {
       found = await eve.collect(left);
     }
     check("it is finished all the same and waits for them", [found.status, found.json.data?.length, await eve.left()], [200, 1, 3]);
+  },
+
+  async "the way the app asks, as a stream"() {
+    const eve = await Somebody.new();
+    const last = (answer) => {
+      const [name, data] = answer.json.text.trim().split("\n\n").filter((event) => event.startsWith("event:")).at(-1).split("\n");
+      return [name, JSON.parse(data.slice(6))];
+    };
+    const key = crypto.randomUUID();
+    const [name, made] = last(await eve.paint("a harbour", { key, watched: true }));
+    check("a stream ends with the picture", [name, made.data?.length, made.picture?.key, await eve.left()], ["event: completed", 1, key, 4]);
+    const [wrong, refused] = last(await eve.paint("MOCK_BAD_WORDS", { watched: true }));
+    check("or with why there is none", [wrong, refused.status, refused.error?.code, refused.error?.reason], ["event: error", 400, "moderation_blocked", "sexual"]);
+
+    const left = crypto.randomUUID();
+    const gone = new AbortController();
+    const cut = eve.paint("MOCK_SLOW", { key: left, signal: gone.signal, watched: true }).catch(() => "cut");
+    await sleep(700);
+    gone.abort();
+    check("the app goes away in the middle of it", await cut, "cut");
+    let found;
+    for (let n = 0; n < 12 && found?.status !== 200; n += 1) {
+      await sleep(500);
+      found = await eve.collect(left);
+    }
+    check("and finds it by its name", [found.status, found.json.data?.length, await eve.left()], [200, 1, 3]);
   },
 
   async "Pro"() {
